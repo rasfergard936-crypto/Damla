@@ -1,0 +1,27 @@
+[workspace]
+members = [
+  "crates/damla-shared",
+  "crates/damla-app",
+]
+resolver = "2"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+
+[workspace.dependencies]
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+thiserror = "2.0.27"
+chrono = { version = "0.4.46", features = ["serde"] }
+tokio = { version = "1.55.1", features = ["full"] }
+tracing = "0.1.45"
+tracing-subscriber = { version = "0.3.24", features = ["env-filter"] }
+
+[profile.release]
+codegen-units = 1
+lto = true
+opt-level = 3
+panic = "abort"
+strip = true
