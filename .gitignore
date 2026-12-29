@@ -1,0 +1,44 @@
+# Rust
+/target/
+**/target/
+**/*.rs.bk
+
+# Node / Frontend
+node_modules/
+ui/dist/
+ui/.vite/
+*.tsbuildinfo
+
+# Ortam ve gizli yapılandırmalar
+.env
+.env.*
+!.env.example
+
+# Geçici ve indirilen ikili dosyalar / paket çıktıları
+_tmp_scaffold/
+*.tmp
+*.bak
+*.exe
+*.AppImage
+*.deb
+yt-dlp
+yt-dlp_linux
+deno
+N_m3u8DL-RE
+ffmpeg
+ffprobe
+
+# Veritabanı ve günlük dosyaları
+*.db
+*.db-wal
+*.db-shm
+*.db-journal
+*.sqlite
+*.sqlite3
+*.log
+
+# İşletim sistemi ve geçici editör dosyaları
+.DS_Store
+Thumbs.db
+*.swp
+*.swo
