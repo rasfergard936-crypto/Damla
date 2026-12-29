@@ -33,27 +33,12 @@ pub fn atomic_rename_with_retry(src: &Path, dst: &Path) -> io::Result<()> {
 }
 
 fn try_replace_file(src: &Path, dst: &Path) -> io::Result<()> {
-    #[cfg(unix)]
-    {
-        fs::rename(src, dst)
-    }
-
-    #[cfg(windows)]
-    {
-        // Windows'ta `fs::rename` hedef dosya mevcutsa bazen hata verebilir;
-        // önce doğrudan rename dene, hedef varsa kaldırıp tekrar rename et.
-        match fs::rename(src, dst) {
-            Ok(()) => Ok(()),
-            Err(err) if dst.exists() => {
-                if fs::remove_file(dst).is_ok() {
-                    fs::rename(src, dst)
-                } else {
-                    Err(err)
-                }
-            }
-            Err(err) => Err(err),
-        }
-    }
+    // Hem Unix hem modern Rust Windows (`SetFileInformationByHandle(FileRenameInfo)` /
+    // `MoveFileExW(MOVEFILE_REPLACE_EXISTING)`) üzerinde `fs::rename` mevcut hedefi
+    // hedef dosyayı önceden silmeden atomik olarak değiştirir.
+    // Önceden `fs::remove_file(dst)` çağırmak çapraz-disk (`ERROR_NOT_SAME_DEVICE`) veya
+    // geçici kilit hatalarında `create_new(true)` rezervasyonunu bozarak TOCTOU açığı oluşturur.
+    fs::rename(src, dst)
 }
 
 fn is_retryable_lock_error(err: &io::Error) -> bool {

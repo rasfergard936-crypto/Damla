@@ -1,10 +1,22 @@
 #![forbid(unsafe_code)]
 
+pub mod db;
 pub mod error;
 pub mod models;
+pub mod parser;
 
-pub use error::{UserErrorCode, user_friendly_message};
+pub use db::{Database, DbError};
+pub use error::{
+    EngineErrorClassification, UserErrorCode, classify_engine_error, is_sensitive_header_name,
+    mask_header_pair, sanitize_command_for_log, sanitize_log_text, user_friendly_message,
+};
 pub use models::{
-    AppSettings, DownloadJob, DownloadStatus, MediaFormat, SpeedLimit, SubtitleMode, ThemeMode,
-    ToolId, ToolMetadata, ToolState, VideoQuality,
+    AppSettings, DownloadHistoryEntry, DownloadJob, DownloadRoute, DownloadStatus, EnqueueRequest,
+    InlineManifest, JobExecutionContext, ManifestKind, MediaFormat, MediaMeta, ProgressUpdate,
+    SpeedLimit, SubtitleMode, ThemeMode, ToolId, ToolMetadata, ToolState, VideoQuality,
+};
+pub use parser::{
+    MonotonicProgressTracker, ParsedProgress, ProgressSnapshot, decode_output_line,
+    is_merging_status_line, parse_meta_line, parse_nm3u8dl_progress_line,
+    parse_yt_dlp_progress_line, strip_ansi_codes,
 };

@@ -480,7 +480,6 @@ impl ManagedChild {
         if self.cleaned {
             return;
         }
-        self.cleaned = true;
 
         #[cfg(unix)]
         {
@@ -519,6 +518,7 @@ impl ManagedChild {
             let _ = self.child.try_wait();
         }
 
+        self.cleaned = true;
         self.registry.unregister(self.token);
     }
 

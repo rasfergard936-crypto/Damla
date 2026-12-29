@@ -81,6 +81,13 @@ impl MediaFormat {
             _ => None,
         }
     }
+
+    pub fn file_extension(self) -> &'static str {
+        match self {
+            Self::VideoMp4 => "mp4",
+            Self::AudioMp3 => "mp3",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -150,6 +157,16 @@ impl SpeedLimit {
             Self::Mbps10 => Some(10 * 1024 * 1024),
         }
     }
+
+    /// `yt-dlp -r` ve `N_m3u8DL-RE -R` için doğrulanmış hız sınırı bayrağı değeri.
+    pub fn cli_rate_arg(self) -> Option<&'static str> {
+        match self {
+            Self::Unlimited => None,
+            Self::Mbps2 => Some("2M"),
+            Self::Mbps5 => Some("5M"),
+            Self::Mbps10 => Some("10M"),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -179,6 +196,78 @@ impl AppSettings {
     }
 }
 
+/// İndirme yönlendirme kararı (iç orkestrasyon için; arayüz metinlerinde kullanılmaz).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DownloadRoute {
+    StreamManifest,
+    WebMedia,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ManifestKind {
+    M3u8,
+    Mpd,
+    Ism,
+}
+
+impl ManifestKind {
+    pub fn extension(self) -> &'static str {
+        match self {
+            Self::M3u8 => "m3u8",
+            Self::Mpd => "mpd",
+            Self::Ism => "ism",
+        }
+    }
+}
+
+/// Tarayıcı köprüsünden veya doğrudan gelen `blob:` / inline akış manifest içeriği.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InlineManifest {
+    pub content: String,
+    pub kind: ManifestKind,
+    pub base_url: Option<String>,
+}
+
+/// Yeni indirme kuyruğa ekleme isteği.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EnqueueRequest {
+    pub url: String,
+    pub page_url: Option<String>,
+    pub title: Option<String>,
+    pub format: MediaFormat,
+    pub quality: VideoQuality,
+    #[serde(default)]
+    pub headers: Vec<(String, String)>,
+    pub base_url: Option<String>,
+    pub inline_manifest: Option<InlineManifest>,
+}
+
+impl EnqueueRequest {
+    pub fn simple(url: impl Into<String>, format: MediaFormat, quality: VideoQuality) -> Self {
+        Self {
+            url: url.into(),
+            page_url: None,
+            title: None,
+            format,
+            quality,
+            headers: Vec::new(),
+            base_url: None,
+            inline_manifest: None,
+        }
+    }
+}
+
+/// Alt süreçleri yeniden başlatırken (Devam / Tekrar Dene) gereken gizli olmayan/oturum bağlamı.
+/// UI'a gönderilen `DownloadJob` nesnesinden ayrı tutulur.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JobExecutionContext {
+    pub base_url: Option<String>,
+    pub headers: Vec<(String, String)>,
+    pub manifest_rel_path: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct DownloadJob {
     pub id: String,
@@ -200,6 +289,42 @@ pub struct DownloadJob {
     pub error_message: Option<String>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
+}
+
+/// Tamamlanan indirmelerin kalıcı geçmiş kaydı (`download_history` tablosu).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DownloadHistoryEntry {
+    pub id: String,
+    pub job_id: String,
+    pub url: String,
+    pub title: String,
+    pub thumbnail_url: Option<String>,
+    pub duration_secs: Option<u64>,
+    pub format: MediaFormat,
+    pub quality: VideoQuality,
+    pub output_path: String,
+    pub file_size_bytes: u64,
+    pub completed_at: DateTime<Utc>,
+}
+
+/// İndirme akışından okunan anlık ilerleme güncellemesi.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ProgressUpdate {
+    pub job_id: String,
+    pub status: DownloadStatus,
+    pub progress_percent: f64,
+    pub downloaded_bytes: u64,
+    pub total_bytes: Option<u64>,
+    pub speed_bytes_per_sec: Option<u64>,
+    pub eta_secs: Option<u64>,
+}
+
+/// `META|title|thumbnail|duration` satırından ayrıştırılan medya üstverisi.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MediaMeta {
+    pub title: Option<String>,
+    pub thumbnail_url: Option<String>,
+    pub duration_secs: Option<u64>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -294,5 +419,13 @@ mod tests {
         assert_eq!(DownloadStatus::Merging.display_tr(), "Birleştiriliyor");
         assert_eq!(DownloadStatus::Paused.display_tr(), "Duraklatıldı");
         assert_eq!(DownloadStatus::Completed.display_tr(), "Tamamlandı");
+    }
+
+    #[test]
+    fn speed_limit_cli_args_match_verified_flags() {
+        assert_eq!(SpeedLimit::Unlimited.cli_rate_arg(), None);
+        assert_eq!(SpeedLimit::Mbps2.cli_rate_arg(), Some("2M"));
+        assert_eq!(SpeedLimit::Mbps5.cli_rate_arg(), Some("5M"));
+        assert_eq!(SpeedLimit::Mbps10.cli_rate_arg(), Some("10M"));
     }
 }

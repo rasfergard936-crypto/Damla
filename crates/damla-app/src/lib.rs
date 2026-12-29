@@ -1,6 +1,8 @@
 #![deny(unsafe_code)]
 
 pub mod db;
+pub mod engine;
+pub mod logging;
 pub mod paths;
 pub mod platform_process;
 pub mod tools;
@@ -10,16 +12,20 @@ use std::sync::Arc;
 use tauri::Manager;
 
 use crate::db::Database;
+use crate::engine::DownloadOrchestrator;
+use crate::logging::AppLogger;
 use crate::paths::AppPaths;
 use crate::platform_process::ProcessRegistry;
 use crate::tools::ToolManager;
 
-/// Faz A1 çekirdek uygulama durumu.
+/// Faz A1–A2 çekirdek uygulama durumu.
 pub struct AppState {
     pub paths: AppPaths,
     pub db: Database,
     pub processes: ProcessRegistry,
     pub tools: ToolManager,
+    pub logger: AppLogger,
+    pub orchestrator: DownloadOrchestrator,
 }
 
 #[forbid(unsafe_code)]
@@ -59,6 +65,14 @@ pub fn run() {
 
             let tools = ToolManager::new(paths.clone(), processes_for_setup.clone())
                 .map_err(|e| Box::new(e) as Box<dyn std::error::Error>)?;
+            let logger = AppLogger::new(paths.log_path.clone());
+            let orchestrator = DownloadOrchestrator::new(
+                db.clone(),
+                paths.clone(),
+                processes_for_setup.clone(),
+                &tools,
+                logger.clone(),
+            );
 
             let app_handle = app.handle().clone();
             let signal_registry = processes_for_setup.clone();
@@ -75,6 +89,8 @@ pub fn run() {
                 db,
                 processes: processes_for_setup,
                 tools,
+                logger,
+                orchestrator,
             }));
             Ok(())
         })
