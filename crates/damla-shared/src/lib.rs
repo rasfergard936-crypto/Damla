@@ -1,10 +1,19 @@
 #![forbid(unsafe_code)]
 
+pub mod bridge;
 pub mod db;
 pub mod error;
 pub mod models;
 pub mod parser;
 
+pub use bridge::{
+    BRIDGE_ERR_DB_ERROR, BRIDGE_ERR_INTERNAL, BRIDGE_ERR_INVALID_JSON, BRIDGE_ERR_INVALID_REQUEST,
+    BRIDGE_ERR_MESSAGE_TOO_LARGE, BRIDGE_ERR_RESPONSE_TOO_LARGE, BRIDGE_WAKEUP_ARG,
+    BridgeDownloadPayload, BridgeInboxItem, BridgeInboxStatus, BridgeRequest, BridgeResponse,
+    BridgeValidationError, MAX_CLIENT_MESSAGE_BYTES, MAX_HOST_RESPONSE_BYTES,
+    NATIVE_HOST_DESCRIPTION, NATIVE_HOST_NAME, resolve_data_dir_for_unix,
+    resolve_data_dir_for_windows, resolve_default_data_dir, resolve_default_db_path,
+};
 pub use db::{Database, DbError};
 pub use error::{
     EngineErrorClassification, UserErrorCode, classify_engine_error, is_sensitive_header_name,

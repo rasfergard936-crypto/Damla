@@ -74,9 +74,9 @@ Her faz sonunda ilgili maddeler, Faz A4 ve Faz B2 sonunda ise ilgili aşamanın 
 ---
 
 ## 6. Aşama B — Köprü, Eklenti ve Paketleme (Faz B1–B2)
-- [ ] `crates/damla-bridge`: Portsuz, 4-byte LE framing, `1 MiB` yanıt sınırı, bozuk JSON'da çökmeden `BridgeResponse::Error`.
-- [ ] `--register`, `--register-extension`, bilinmeyen bayrakta yardım ve sıfır dışı çıkış; `is_registered()` exe varlığı + Windows `\\?\` temizliği.
-- [ ] Linux 4 tarayıcı yolu (`google-chrome`, `chromium`, `microsoft-edge`, `BraveSoftware/Brave-Browser`) + Windows `HKCU` + `Damla --bridge-wakeup`.
+- [x] `crates/damla-bridge`: Portsuz, 4-byte LE framing, `1 MiB` yanıt sınırı, bozuk JSON'da çökmeden `BridgeResponse::Error`.
+- [x] `--register`, `--register-extension`, bilinmeyen bayrakta yardım ve sıfır dışı çıkış; `is_registered()` exe varlığı + Windows `\\?\` temizliği.
+- [x] Linux 4 tarayıcı yolu (`google-chrome`, `chromium`, `microsoft-edge`, `BraveSoftware/Brave-Browser`) + Windows `HKCU` + `Damla --bridge-wakeup`.
 - [ ] `extension/`: CWS 2026 uyumlu MV3, YouTube alan adları kesin hariç, `chrome.storage.session`, tek ana video + tek `İndir`, çift tık kilidi, sıfır jargon ve Anti-AI-Slop.
 - [ ] Linux `.AppImage`/`.deb`, Windows `installer/damla.iss`, `.github/workflows/ci.yml` ve `.github/workflows/release.yml` doğrulandı.
 

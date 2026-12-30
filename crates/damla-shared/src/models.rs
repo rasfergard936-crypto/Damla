@@ -94,8 +94,11 @@ impl MediaFormat {
 #[serde(rename_all = "snake_case")]
 pub enum VideoQuality {
     Best,
+    #[serde(alias = "1080p")]
     P1080,
+    #[serde(alias = "720p")]
     P720,
+    #[serde(alias = "480p")]
     P480,
 }
 

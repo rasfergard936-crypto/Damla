@@ -1,0 +1,28 @@
+[package]
+name = "damla-bridge"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Damla portsuz tarayici Native Messaging koprusu"
+
+[lib]
+name = "damla_bridge"
+path = "src/lib.rs"
+
+[[bin]]
+name = "damla-bridge"
+path = "src/main.rs"
+
+[dependencies]
+damla-shared = { path = "../damla-shared" }
+dirs.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+winreg = "0.56.0"
+
+[dev-dependencies]
+tempfile = "3.27.0"

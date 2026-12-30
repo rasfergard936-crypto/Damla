@@ -767,10 +767,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "damla-bridge"
+version = "0.1.0"
+dependencies = [
+ "damla-shared",
+ "dirs",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.27",
+ "tokio",
+ "winreg",
+]
+
+[[package]]
 name = "damla-shared"
 version = "0.1.0"
 dependencies = [
  "chrono",
+ "dirs",
  "rusqlite",
  "serde",
  "serde_json",
@@ -778,6 +793,7 @@ dependencies = [
  "thiserror 2.0.27",
  "tokio",
  "tracing",
+ "uuid",
 ]
 
 [[package]]

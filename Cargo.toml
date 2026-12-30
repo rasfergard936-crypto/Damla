@@ -2,6 +2,7 @@
 members = [
   "crates/damla-shared",
   "crates/damla-app",
+  "crates/damla-bridge",
 ]
 resolver = "2"
 
@@ -21,6 +22,7 @@ tracing-subscriber = { version = "0.3.24", features = ["env-filter"] }
 rusqlite = { version = "0.44.0", features = ["bundled"] }
 uuid = { version = "1.30.0", features = ["v4"] }
 fs4 = "1.1.1"
+dirs = "7.0.0"
 
 [profile.release]
 codegen-units = 1

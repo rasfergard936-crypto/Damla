@@ -1,6 +1,7 @@
 #![deny(unsafe_code)]
 
 pub mod bootstrap;
+pub mod bridge_inbox;
 pub mod db;
 pub mod engine;
 pub mod ipc;
@@ -16,6 +17,7 @@ use std::sync::Arc;
 use tauri::Manager;
 
 use crate::bootstrap::BootstrapManager;
+use crate::bridge_inbox::BridgeInboxConsumer;
 use crate::db::Database;
 use crate::engine::DownloadOrchestrator;
 use crate::logging::AppLogger;
@@ -23,7 +25,7 @@ use crate::paths::AppPaths;
 use crate::platform_process::ProcessRegistry;
 use crate::tools::ToolManager;
 
-/// Faz A1–A3 çekirdek uygulama durumu.
+/// Faz A1–B1 çekirdek uygulama durumu.
 pub struct AppState {
     pub paths: AppPaths,
     pub db: Database,
@@ -32,6 +34,7 @@ pub struct AppState {
     pub logger: AppLogger,
     pub orchestrator: DownloadOrchestrator,
     pub bootstrap: BootstrapManager,
+    pub bridge_inbox: BridgeInboxConsumer,
 }
 
 #[forbid(unsafe_code)]
@@ -49,8 +52,22 @@ pub fn run() {
     let processes_for_events = processes.clone();
 
     let app = tauri::Builder::default()
-        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
+        .plugin(tauri_plugin_single_instance::init(|app, args, _cwd| {
             tray::focus_main_window(app);
+            if bridge_inbox::has_bridge_wakeup_arg(&args)
+                && let Some(state) = app.try_state::<Arc<AppState>>()
+            {
+                let consumer = state.bridge_inbox.clone();
+                let tools = state.tools.clone();
+                let logger = state.logger.clone();
+                tauri::async_runtime::spawn(async move {
+                    if let Err(err) = consumer.drain_if_tools_ready(&tools).await {
+                        logger
+                            .error(None, format!("köprü kutusu işlenemedi: {err}"))
+                            .await;
+                    }
+                });
+            }
         }))
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_clipboard_manager::init())
@@ -103,23 +120,50 @@ pub fn run() {
 
             let initial_ready = tauri::async_runtime::block_on(tools.all_tools_present());
             let bootstrap = BootstrapManager::new(initial_ready);
+            let bridge_inbox =
+                BridgeInboxConsumer::new(db.clone(), orchestrator.clone(), logger.clone());
             if initial_ready {
                 bootstrap.spawn_daily_update_once(tools.clone(), db.clone(), logger.clone());
             }
 
-            ipc::spawn_orchestrator_event_bridge(app.handle().clone(), orchestrator.clone());
+            let startup_consumer = bridge_inbox.clone();
+            let startup_logger = logger.clone();
+            let tray_orchestrator = orchestrator.clone();
+            let tray_processes = processes_for_setup.clone();
+            let signal_registry = processes_for_setup.clone();
+            let signal_orchestrator = orchestrator.clone();
 
-            if let Err(err) = tray::setup_tray(
-                app.handle(),
-                orchestrator.clone(),
-                processes_for_setup.clone(),
-            ) {
+            app.manage(Arc::new(AppState {
+                paths,
+                db,
+                processes: processes_for_setup,
+                tools,
+                logger,
+                orchestrator: orchestrator.clone(),
+                bootstrap,
+                bridge_inbox,
+            }));
+
+            ipc::spawn_orchestrator_event_bridge(app.handle().clone(), orchestrator);
+
+            if bridge_inbox::has_bridge_wakeup_arg(std::env::args()) {
+                tray::focus_main_window(app.handle());
+            }
+            if initial_ready {
+                tauri::async_runtime::spawn(async move {
+                    if let Err(err) = startup_consumer.drain_pending().await {
+                        startup_logger
+                            .error(None, format!("başlangıç köprü kutusu işlenemedi: {err}"))
+                            .await;
+                    }
+                });
+            }
+
+            if let Err(err) = tray::setup_tray(app.handle(), tray_orchestrator, tray_processes) {
                 tracing::warn!("Sistem tepsisi ikonu oluşturulamadı: {err}");
             }
 
             let app_handle = app.handle().clone();
-            let signal_registry = processes_for_setup.clone();
-            let signal_orchestrator = orchestrator.clone();
             tauri::async_runtime::spawn(async move {
                 if signal_registry.wait_for_shutdown_signal().await {
                     signal_orchestrator.begin_shutdown();
@@ -130,16 +174,6 @@ pub fn run() {
                     app_handle.exit(0);
                 }
             });
-
-            app.manage(Arc::new(AppState {
-                paths,
-                db,
-                processes: processes_for_setup,
-                tools,
-                logger,
-                orchestrator,
-                bootstrap,
-            }));
             Ok(())
         })
         .build(tauri::generate_context!());

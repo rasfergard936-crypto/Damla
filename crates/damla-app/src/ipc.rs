@@ -108,6 +108,20 @@ pub async fn ensure_tools_ready(
             let _ = app_for_emit.emit(EVENT_BOOTSTRAP_STATUS, ev);
         })
         .await;
+    if status.phase == crate::bootstrap::BootstrapPhase::Ready {
+        let consumer = state.bridge_inbox.clone();
+        let logger = state.logger.clone();
+        tauri::async_runtime::spawn(async move {
+            if let Err(err) = consumer.drain_pending().await {
+                logger
+                    .error(
+                        None,
+                        format!("kurulum sonrası köprü kutusu işlenemedi: {err}"),
+                    )
+                    .await;
+            }
+        });
+    }
     Ok(status)
 }
 
