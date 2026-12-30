@@ -164,8 +164,10 @@ pub fn classify_engine_error(raw_output: &str) -> EngineErrorClassification {
             "connection reset",
             "connection refused",
             "connection aborted",
+            "failed to establish a new connection",
             "temporary failure in name resolution",
             "name or service not known",
+            "nodename nor servname",
             "getaddrinfo failed",
             "failed to resolve",
             "network is unreachable",
@@ -174,7 +176,6 @@ pub fn classify_engine_error(raw_output: &str) -> EngineErrorClassification {
             "eof occurred in violation of protocol",
             "ssl:",
             "tls handshake",
-            "unable to download webpage",
             "socket error",
         ],
     );
@@ -209,6 +210,15 @@ pub fn classify_engine_error(raw_output: &str) -> EngineErrorClassification {
             is_drm: false,
             is_waf_or_403: false,
             is_network: false,
+        };
+    }
+
+    if lower.contains("unable to download webpage") {
+        return EngineErrorClassification {
+            code: UserErrorCode::NetworkDisconnected,
+            is_drm: false,
+            is_waf_or_403: false,
+            is_network: true,
         };
     }
 
@@ -429,6 +439,18 @@ mod tests {
 
         let unsup = classify_engine_error("ERROR: Unsupported URL: https://example.com/nope");
         assert_eq!(unsup.code, UserErrorCode::UnsupportedSource);
+
+        let http_404 = classify_engine_error(
+            "ERROR: [generic] does-not-exist-404: Unable to download webpage: HTTP Error 404: Not Found",
+        );
+        assert_eq!(http_404.code, UserErrorCode::UnsupportedSource);
+        assert!(!http_404.is_network);
+
+        let dns_err = classify_engine_error(
+            "ERROR: [generic] video: Unable to download webpage: Failed to resolve 'nonexistent.invalid'",
+        );
+        assert_eq!(dns_err.code, UserErrorCode::NetworkDisconnected);
+        assert!(dns_err.is_network);
     }
 
     #[test]

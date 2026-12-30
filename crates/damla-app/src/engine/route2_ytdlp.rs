@@ -10,7 +10,9 @@ use tokio::sync::{mpsc, watch};
 
 use crate::engine::media::JobControlSignal;
 use crate::engine::route1_nm3u8dl::{RouteLiveEvent, find_primary_output_file};
-use crate::engine::stream_runner::{StreamCommandSpec, StreamRunOutcome, run_streaming_command};
+use crate::engine::stream_runner::{
+    StreamCommandSpec, StreamFraming, StreamRunOutcome, run_streaming_command,
+};
 use crate::logging::AppLogger;
 use crate::platform_process::ProcessRegistry;
 
@@ -246,6 +248,8 @@ async fn run_single_yt_dlp_attempt(
         StreamCommandSpec {
             program: params.yt_dlp_path,
             args: &args,
+            env: &[],
+            framing: StreamFraming::LineDelimited,
             work_dir: params.work_dir,
             job_id: params.job_id,
         },

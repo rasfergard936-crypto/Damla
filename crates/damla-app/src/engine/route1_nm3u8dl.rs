@@ -11,9 +11,20 @@ use serde::Deserialize;
 use tokio::sync::{mpsc, watch};
 
 use crate::engine::media::JobControlSignal;
-use crate::engine::stream_runner::{StreamCommandSpec, StreamRunOutcome, run_streaming_command};
+use crate::engine::stream_runner::{
+    StreamCommandSpec, StreamFraming, StreamRunOutcome, run_streaming_command,
+};
 use crate::logging::AppLogger;
 use crate::platform_process::ProcessRegistry;
+
+/// `N_m3u8DL-RE` (v0.6.0-beta / Spectre.Console) borulanmış stdout üzerinde `TERM=dumb` veya
+/// eksik `LINES`/`COLUMNS` ile çalıştığında `LiveRenderable.RemoveRange` (`SIGABRT`) hatasıyla
+/// çöker. Sabit sanal konsol boyutları hem Linux hem Windows'ta güvenli çalışma sağlar.
+const NM3U8DL_CONSOLE_ENV: &[(&str, &str)] = &[
+    ("TERM", "xterm-256color"),
+    ("LINES", "40"),
+    ("COLUMNS", "160"),
+];
 
 /// Canlı akış olayları (orkestratör progress ve durum takibi için).
 #[derive(Debug, Clone)]
@@ -369,6 +380,8 @@ pub async fn execute_route1(
             StreamCommandSpec {
                 program: params.nm3u8dl_path,
                 args: &meta_args,
+                env: NM3U8DL_CONSOLE_ENV,
+                framing: StreamFraming::LineOrConsoleFrames,
                 work_dir: params.work_dir,
                 job_id: params.job_id,
             },
@@ -468,6 +481,8 @@ pub async fn execute_route1(
         StreamCommandSpec {
             program: params.nm3u8dl_path,
             args: &dl_args,
+            env: NM3U8DL_CONSOLE_ENV,
+            framing: StreamFraming::LineOrConsoleFrames,
             work_dir: params.work_dir,
             job_id: params.job_id,
         },

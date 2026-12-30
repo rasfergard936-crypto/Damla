@@ -982,13 +982,17 @@ async fn is_file_async(path: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
     use flate2::Compression;
+    #[cfg(unix)]
     use flate2::write::GzEncoder;
     use sha2::{Digest, Sha256};
     use std::io::Write;
+    #[cfg(unix)]
     use tar::Builder as TarBuilder;
     use wiremock::matchers::{method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
+    #[cfg(unix)]
     use xz2::write::XzEncoder;
     use zip::write::SimpleFileOptions;
 
@@ -1011,6 +1015,7 @@ mod tests {
         cursor.into_inner()
     }
 
+    #[cfg(unix)]
     fn build_tar_bytes(entries: &[(&str, &[u8])]) -> Vec<u8> {
         let mut buf = Vec::new();
         {
@@ -1027,6 +1032,7 @@ mod tests {
         buf
     }
 
+    #[cfg(unix)]
     fn build_tar_gz_bytes(entries: &[(&str, &[u8])]) -> Vec<u8> {
         let tar_bytes = build_tar_bytes(entries);
         let mut enc = GzEncoder::new(Vec::new(), Compression::default());
@@ -1034,6 +1040,7 @@ mod tests {
         enc.finish().expect("gz finish")
     }
 
+    #[cfg(unix)]
     fn build_tar_xz_bytes(entries: &[(&str, &[u8])]) -> Vec<u8> {
         let tar_bytes = build_tar_bytes(entries);
         let mut enc = XzEncoder::new(Vec::new(), 1);
@@ -1059,6 +1066,7 @@ mod tests {
         .expect("manager")
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn full_mock_install_for_all_four_tools_and_daily_yt_dlp_update_guard() {
         let tmp = tempfile::tempdir().expect("tempdir");
@@ -1241,6 +1249,7 @@ mod tests {
         ));
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn yt_dlp_updater_rejects_broken_binary_without_clobbering_working_install() {
         let tmp = tempfile::tempdir().expect("tempdir");
@@ -1410,6 +1419,66 @@ mod tests {
         let ff = manager.install_ffmpeg_pair(None).await.expect("win ffmpeg");
         assert_eq!(fs::read(ff.ffmpeg).expect("read"), b"win-ffmpeg");
         assert_eq!(fs::read(ff.ffprobe).expect("read"), b"win-ffprobe");
+    }
+
+    #[tokio::test]
+    async fn yt_dlp_windows_update_guard_and_sha256_match_work_cross_platform() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let server = MockServer::start().await;
+        let paths = AppPaths::from_root(tmp.path().join("data"), tmp.path().join("downloads"));
+        paths.ensure_dirs().expect("dirs");
+        let endpoints = ToolEndpoints {
+            yt_dlp_base_url: format!("{}/yt-dlp", server.uri()),
+            deno_base_url: format!("{}/deno", server.uri()),
+            nm3u8dl_latest_api_url: format!("{}/nm3u8dl/releases/latest", server.uri()),
+            ffmpeg_base_url: format!("{}/ffmpeg", server.uri()),
+        };
+        let manager = ToolManager::with_config(
+            paths.clone(),
+            TargetPlatform::WindowsX64,
+            endpoints,
+            ProcessRegistry::new(),
+        )
+        .expect("win manager");
+        let db = Database::open(&paths.db_path).await.expect("db");
+
+        let existing = b"existing-yt-dlp-win-exe-bytes";
+        let sha = sha256_bytes(existing);
+        fs::write(manager.yt_dlp_path(), existing).expect("write yt-dlp.exe");
+        Mock::given(method("GET"))
+            .and(path("/yt-dlp/SHA2-256SUMS"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_string(format!("{sha}  yt-dlp.exe\n")),
+            )
+            .mount(&server)
+            .await;
+
+        let t0 = Utc::now();
+        let first = manager
+            .update_yt_dlp_if_due(&db, t0, false)
+            .await
+            .expect("first check");
+        assert_eq!(
+            first,
+            YtDlpUpdateOutcome::AlreadyUpToDate {
+                sha256: sha.clone()
+            }
+        );
+
+        let within_day = manager
+            .update_yt_dlp_if_due(&db, t0 + chrono::Duration::hours(1), false)
+            .await
+            .expect("throttled check");
+        assert_eq!(within_day, YtDlpUpdateOutcome::SkippedRecentlyChecked);
+
+        let next_day = manager
+            .update_yt_dlp_if_due(&db, t0 + chrono::Duration::hours(25), false)
+            .await
+            .expect("next day check");
+        assert_eq!(
+            next_day,
+            YtDlpUpdateOutcome::AlreadyUpToDate { sha256: sha }
+        );
     }
 
     #[tokio::test]

@@ -277,7 +277,7 @@ impl BootstrapManager {
             return;
         }
 
-        tokio::spawn(async move {
+        let task = async move {
             if let Err(err) = tools.update_yt_dlp_if_due(&db, Utc::now(), false).await {
                 logger
                     .warn(
@@ -286,7 +286,13 @@ impl BootstrapManager {
                     )
                     .await;
             }
-        });
+        };
+
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn(task);
+        } else {
+            tauri::async_runtime::spawn(task);
+        }
     }
 }
 
@@ -427,5 +433,36 @@ mod tests {
         let r3 = manager.ensure_ready(&tools, &db, &logger, |_| {}).await;
         assert_eq!(r3.phase, BootstrapPhase::Failed);
         assert_eq!(hits.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn spawn_daily_update_once_works_outside_tokio_reactor() {
+        use crate::paths::AppPaths;
+        use crate::platform_process::ProcessRegistry;
+        use crate::tools::{TargetPlatform, ToolEndpoints};
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let paths = AppPaths::from_root(tmp.path().join("data"), tmp.path().join("downloads"));
+        paths.ensure_dirs().expect("dirs");
+        let endpoints = ToolEndpoints {
+            yt_dlp_base_url: "http://127.0.0.1:1/yt-dlp".to_owned(),
+            deno_base_url: "http://127.0.0.1:1/deno".to_owned(),
+            nm3u8dl_latest_api_url: "http://127.0.0.1:1/nm3u8dl".to_owned(),
+            ffmpeg_base_url: "http://127.0.0.1:1/ffmpeg".to_owned(),
+        };
+        let tools = ToolManager::with_config(
+            paths.clone(),
+            TargetPlatform::LinuxX64,
+            endpoints,
+            ProcessRegistry::new(),
+        )
+        .expect("tools");
+        let db = tauri::async_runtime::block_on(Database::open(paths.db_path.clone())).expect("db");
+        let logger = AppLogger::new(paths.log_path.clone());
+        let manager = BootstrapManager::new(true);
+
+        // Senkron Tauri `setup()` iş parçacığından (Tokio bağlamı dışından) paniklemeden çalışmalı.
+        assert!(tokio::runtime::Handle::try_current().is_err());
+        manager.spawn_daily_update_once(tools, db, logger);
     }
 }

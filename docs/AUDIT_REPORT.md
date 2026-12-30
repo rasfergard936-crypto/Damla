@@ -1,87 +1,69 @@
-# Damla — Faz A3 Denetim Raporu (`AUDIT_REPORT.md`)
+# Damla — Çekirdek (`v0.1-core`) Final Denetim Raporu (`AUDIT_REPORT.md`)
 
 **Denetim Tarihi:** 30 Aralık 2026  
-**Kapsam:** Faz A3 — Ultra Sade / Anti-AI-Slop React 19 Arayüzü, Tauri v2 IPC & Olay Köprüsü, Wayland-Güvenli Akıllı Pano, Sistem Tepsisi, İlk Açılış Bileşen Hazırlığı ve Ayarlar  
-**Referans Belgeler:** `AGENTS.md`, `docs/SPEC.md`, `docs/PHASES.md`, `docs/AUDIT_CHECKLIST.md`  
-**İlk Salt-Okunur Denetim Sonucu:** **FAIL** *(1× P0, 4× P1, 1× P2 bulgu tespit edildi)*  
+**Kapsam:** Faz B1'e geçiş öncesi tüm `v0.1-core` çekirdeği (`crates/damla-shared`, `crates/damla-app`, `ui/`), Faz A4'te yapılan 6 düzeltme (`stream_runner.rs`, `route1_nm3u8dl.rs`, `route2_ytdlp.rs`, `parser.rs`, `error.rs`, `bootstrap.rs`, `tauri.conf.json`) ve Windows (`#[cfg(windows)]`) uyumluluğu  
+**Referans Belgeler:** `AGENTS.md`, `docs/SPEC.md`, `docs/PHASES.md`, `docs/E2E_VERIFICATION.md`, `docs/AUDIT_CHECKLIST.md`, `docs/VERIFIED_FLAGS.md`  
+**İlk Denetim Durumu:** **DÜZELTME GEREKLİ** *(0× P0, 2× P1 Windows platform/test uyumsuzluğu; 6 Faz A4 düzeltmesinin tamamı temiz)*  
 **Düzeltme Sonrası Nihai Sonuç:** **PASS**
 
 ---
 
-## 1. Zorunlu Tarama ve Sözleşme Kontrol Matrisi
+## 1. Faz A4'te Yapılan 6 Düzeltmenin Satır Satır Denetimi
 
-| Denetim Başlığı | Durum | Kanıt / Açıklama |
+| # | Dosya | Denetim Sonucu | Linux + Windows Teknik Değerlendirme |
+|---|---|---|---|
+| 1 | `crates/damla-app/src/engine/route1_nm3u8dl.rs` | **TEMİZ** | `NM3U8DL_CONSOLE_ENV` (`TERM=xterm-256color`, `LINES=40`, `COLUMNS=160`) hem meta keşif hem indirme çağrılarında `StreamCommandSpec.env` ile aktarılıyor. Windows'ta `CREATE_NO_WINDOW` + borulanmış stdout altında `Spectre.Console` boyut fallback'i güvenli; `--no-ansi-color` + `strip_ansi_codes` olası kaçış dizilerini temizliyor. |
+| 2 | `crates/damla-app/src/engine/stream_runner.rs` | **TEMİZ** | `StreamFraming::LineOrConsoleFrames`, `decode_utf8_streaming` (bölünmüş çok-baytlı UTF-8 karakterlerini korur), `extract_complete_console_frames` (`\r\n`, `\n`, `\r`, zaman damgası ve `Vid`/`Aud`/`Sub` sınırları) ve `CONSOLE_FRAME_IDLE_FLUSH` (150 ms) satır satır incelendi. Tokio `1.55.1` Windows `ChildStdout` (`Blocking<ArcFile>`) iptal-güvenli (`State::Busy` korunur); `MAX_LINE_BYTES` (64 KiB) bellek sınırı ve `append_tail` UTF-8 sınır koruması paniksiz. |
+| 3 | `crates/damla-shared/src/parser.rs` | **TEMİZ** | `normalize_nm3u8dl_progress_line` tüm dilimlemelerde `is_char_boundary` ve ASCII uzunluk garantisiyle paniksiz çalışıyor; `is_merging_status_line` başlangıç bilgi uyarısını (`automatically enabled` / `muxafterdone is detected`) dışlayıp gerçek `Binary merging...` / `Muxing to ` aşamalarını yakalıyor. |
+| 4 | `crates/damla-shared/src/error.rs` | **TEMİZ** | Belirli `UnsupportedSource` (`http error 404`, `404 not found`, `410 gone` vb.) kontrolleri genel `unable to download webpage` ağ yedeğinden önce geliyor; DNS / `connection refused` / `timed out` yine `NetworkDisconnected` olarak kalıyor. `mask_inline_sensitive_headers` yalnızca bayt-uzunluğu koruyan `to_ascii_lowercase()` kullandığı için UTF-8 indeks paniği yok. |
+| 5 | `crates/damla-app/tauri.conf.json` | **TEMİZ** | `beforeDevCommand: "npm --prefix ../ui run dev"`, `beforeBuildCommand: "npm --prefix ../ui run build"` (`crates/` çalışma dizininden `../ui` → `ui/` doğrulandı, Windows `cmd.exe` + Node `npm` için taşınabilir) ve `frontendDist: "../../ui/dist"` (`crates/damla-app/` göreli yolu) doğru. |
+| 6 | `crates/damla-app/src/bootstrap.rs` | **TEMİZ** | `spawn_daily_update_once` mevcut Tokio bağlamında `Handle::try_current()`, senkron Tauri `setup()` iş parçacığında `tauri::async_runtime::spawn` kullanıyor; `spawn_daily_update_once_works_outside_tokio_reactor` testiyle kilitli. |
+
+---
+
+## 2. Çekirdek ve Windows (`#[cfg(windows)]`) Sözleşme Kontrol Matrisi
+
+| Denetim Alanı | Durum | Kanıt |
 |---|---|---|
-| **Zorunlu `grep` #1 — AI-Slop Taraması (`ui/src`, `ui/index.html`)** | **PASS** | `grep -rnE "gradient\|backdrop-blur\|purple\|violet\|fuchsia\|indigo\|cyan\|animate-bounce\|animate-pulse\|rounded-xl\|rounded-2xl\|rounded-3xl\|shadow-" ui/src ui/index.html` → **0 eşleşme**. Emoji, pazarlama/hero başlığı, slogan, rozet, sekme ve sahte istatistik kutusu yok. |
-| **Zorunlu `grep` #2 — Teknik Jargon Taraması (`ui/src`, `ui/index.html`)** | **PASS** | `grep -rniE "HLS\|DASH\|MKV\|M3U8\|MPD\|FFmpeg\|yt-dlp\|Deno\|N_m3u8DL-RE\|Muxing\|Sidecar\|HTTP 206\|stderr\|exit code\|\bRPS\b" ui/src ui/index.html` → **0 eşleşme**. Yasal atıflar yalnızca `crates/damla-app/src/licenses.rs` üzerinden *Ayarlar → Açık Kaynak Lisansları* açılır bölümünde gösterilir. Bootstrap ve IPC hata mesajları jargonsuz Türkçedir (birim testli). |
-| **Zorunlu #3 — Akıllı Pano (`focus`/`visibilitychange`) & `capabilities/default.json`** | **PASS** | `ui/src/hooks/useSmartClipboard.ts`: `setInterval`/`setTimeout` arka plan polling **yok**; pano yalnızca `window.focus` ve `document.visibilitychange` (`visible`) olaylarında tek seferlik okunur. `crates/damla-app/capabilities/default.json` içinde `clipboard-manager:allow-read-text` mevcuttur ve en az yetki ilkesi birim testiyle kilitlenmiştir (**F-03**). |
-| **Kesin Renk Paleti, Tipografi ve Düzen (`SPEC.md` §6.1–§6.4)** | **PASS** | `ui/src/index.css`: Açık (`#FAFAFA`, `#FFFFFF`, `#E5E7EB`, `#111827`, `#6B7280`, `#2563EB`, `#DC2626`, `#16A34A`) ve Koyu (`#111214`, `#181A1D`, `#2A2D32`, `#F3F4F6`, `#9CA3AF`, `#3B82F6`) hex değerleri birebir uygulanmış; tek vurgu rengi yalnızca `İndir` düğmesi ve `3px` ilerleme çubuğunda. Sistem fontu, `tabular-nums`, `48px` üst bar (`Damla` + tek Ayarlar ikonu), `680px` ortalı tek sütun, boş durumda yalnızca *"İndirmek için bir video bağlantısı yapıştırın."*, kesin 6 durum (`Sırada`, `Hazırlanıyor`, `İndiriliyor`, `Birleştiriliyor`, `Duraklatıldı`, `Tamamlandı`). |
-| **Bellek Güvenliği & Alt Süreç İzolasyonu** | **PASS** | Tüm yeni Faz A3 modülleri (`bootstrap.rs`, `ipc.rs`, `licenses.rs`, `tray.rs`) `#![forbid(unsafe_code)]`; `unsafe` yalnızca `platform_process.rs` içinde. `PR_SET_PDEATHSIG` ve `--cookies-from-browser` sıfır eşleşme. |
-| **Kapanış / Tepsi Çıkışı / Sinyal Temizliği** | **PASS (F-01 düzeltildi)** | Pencere kapatma, tepsi `Çıkış` ve `SIGINT`/`SIGTERM` yollarında önce `orchestrator.begin_shutdown()`, ardından `processes.terminate_all_*()` çalışır; aktif indirmeler `Paused` olur, `work_dir` korunur ve kapanışta fallback/yetim süreç oluşmaz. |
-| **Teknoloji Yığını & Paket Hijyeni** | **PASS** | Kararlı Tauri v2 (`2.13.1`), React `19.3.1`, TypeScript `~6.0.3` (strict), Vite `8.4.6`, Tailwind CSS `4.3.5`, `lucide-react`. Kullanılmayan `@tauri-apps/plugin-notification` frontend bağımlılığı kaldırıldı (**F-03**). |
+| **Bellek Güvenliği (`#![forbid(unsafe_code)]`)** | **PASS** | Tüm workspace modüllerinde `#![forbid(unsafe_code)]` etkin (`lib.rs` `#![deny(unsafe_code)]` + `#[forbid(unsafe_code)] pub fn run()`); `unsafe` yalnızca `crates/damla-app/src/platform_process.rs` içinde. |
+| **Linux & Windows Süreç İzolasyonu (`platform_process.rs`)** | **PASS** | `PR_SET_PDEATHSIG` 0 eşleşme. Linux `process_group(0)` + `killpg(SIGTERM → 2s → SIGKILL)`. Windows `CREATE_NO_WINDOW` + `CreateJobObjectW` / `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` / `SetInformationJobObject` / `AssignProcessToJobObject` / `TerminateJobObject` / `CloseHandle` çağrıları gerçek `windows-sys v0.101.0` kaynak imzaları ve `tokio v1.55.1` `Child::raw_handle()` ile birebir doğrulandı. Her iki platformda `stdin(Stdio::null())` zorunlu. |
+| **Bloklamayan SQLite (`damla-shared/src/db.rs`)** | **PASS** | `WAL` modu, `foreign_keys = ON`, `busy_timeout = 5000 ms`, tüm DB erişimleri `tokio::task::spawn_blocking` içinde. Başlangıç kurtarması aktif işleri `Paused` yapar ve `work_dir` korur. |
+| **Yönetilen 4 Araç & Güvenlik (`tools/`)** | **PASS** | SHA-256 doğrulama, `.tmp` silme, özyinelemeli + path-traversal korumalı arşiv çıkarma, `.tmp → rename` (Windows hata kodları `5 | 32 | 33` retry), `.bak` rollback, `yt-dlp -U` ve `--cookies-from-browser` 0 kullanım. |
+| **Kuyruk, Yönlendirme ve Çıkış Garantileri (`engine/`)** | **PASS** | Max 2 eşzamanlı iş, `>= 200 MB` disk kontrolü, `final_path.txt` ön temizliği, 403/WAF `--impersonate chrome`, `-c copy → libx264+aac`, zorunlu `ffprobe`, `create_new(true)` + çapraz disk (`EXDEV` / Windows `17`) kopya+rename, kapanışta fallback ve `Failed` önleme. |
+| **Anti-AI-Slop & Sıfır Jargon (`ui/src/`, `ui/index.html`)** | **PASS** | Yasaklı AI-Slop CSS desenleri: **0 eşleşme**. Yasaklı 15 teknik jargon terimi: **0 eşleşme**. `setInterval`/`setTimeout`: **0 eşleşme** (Wayland-güvenli `focus`/`visibilitychange` pano). `--damla-accent` yalnızca `İndir` düğmesi ve `3px` ilerleme çubuğunda. Açık/koyu hex paleti `SPEC.md` §6.1 ile birebir aynı. |
+| **Windows `cargo test --workspace` & `clippy` Uyumluluğu** | **PASS** *(F-01 ve F-02 düzeltildi)* | Tüm `#[cfg(unix)]`/`#[cfg(windows)]` dalları, test yardımcıları, importlar ve `is_absolute()`/`#!/bin/sh` kullanımları doğrulandı. |
 
 ---
 
-## 2. Salt-Okunur Baş Denetçi Bulguları ve Uygulanan Düzeltmeler
+## 3. Tespit Edilen Gerçek Hatalar ve Uygulanan Minimal Düzeltmeler
 
-### F-01 (**P0 — DÜZELTİLDİ**): Uygulama Kapanışı / Tepsi Çıkışı / Sinyal Yarışında Aktif İndirmelerin `Failed` Olması ve Yetim Fallback Süreci Riski
-- **Konum:** `crates/damla-app/src/lib.rs`, `crates/damla-app/src/tray.rs`, `crates/damla-app/src/engine/mod.rs`, `crates/damla-app/src/platform_process.rs`
-- **Sorun:** Pencere kapatma (`RunEvent::ExitRequested`/`Exit`), sistem tepsisi `Çıkış` menüsü veya `SIGINT`/`SIGTERM` sinyalinde `processes.terminate_all_*()` aktif alt süreçleri (`yt-dlp` / `N_m3u8DL-RE`) sonlandırırken `DownloadOrchestrator` işçi görevleri hâlâ `JobControlSignal::Running` durumundaydı. Bu nedenle:
-  1. Rota 2 işçileri alt sürecin sonlanmasını hata sanıp işi SQLite'a `Failed` (*"İndirme sırasında bir sorun oluştu."*) olarak yazıyor ve başlangıç kurtarma sözleşmesini (`SPEC.md` §4.3) bozuyordu.
-  2. Rota 1 işçileri hatayı görünce `<work_dir>/out` klasörünü silip `terminate_all_*()` sonrasında **yeni bir `yt-dlp` fallback alt süreci** başlatabiliyordu (yetim süreç ve kısmi ilerleme kaybı riski).
-  3. `pump_queue()` kapanış sırasında sıradaki yeni işi başlatabiliyordu.
-- **Düzeltme:** `DownloadOrchestrator`'a atomik `shutting_down` bayrağı, `begin_shutdown()` ve `shutdown_and_pause_all(timeout)` eklendi; `pump_queue()` kapanışta yeni iş başlatmayı durdurur ve `execute_job_lifecycle` kapanış sırasındaki kesintileri daima `Paused` olarak (`work_dir` korunarak, fallback yapmadan) işler. `tray.rs` ve `lib.rs` tüm çıkış yollarında `begin_shutdown()` çağrısını süreç sonlandırmasından önce yapar.
-- **Doğrulama:** `shutdown_pauses_active_downloads_without_fallback_or_failure` entegrasyon testi eklendi ve geçti.
+### F-01 (**P1 — DÜZELTİLDİ**, Windows Platform Uyumsuzluğu): `AppPaths::resolve_for_unix` Windows'ta POSIX Mutlak Yolları Reddediyordu
+- **Konum:** `crates/damla-app/src/paths.rs:60-66` ve `crates/damla-app/src/paths.rs:186-205`
+- **Kanıt:** `resolve_for_unix` içinde `xdg.is_absolute()` kullanılıyordu. Windows'ta Rust `Path::new("/custom/xdg").is_absolute()` sürücü/UNC öneki olmadığı için daima `false` döndürür; koşulsuz çalışan `unix_paths_prefer_xdg_data_home` testi Windows'ta `/custom/xdg` yerine `/home/alice/.local/share/damla` alıp kesin olarak kırılırdı.
+- **Kök Neden Düzeltmesi (`+20 / -1` satır):** `is_unix_absolute(path)` yardımcısı (`#[cfg(unix)]` `path.is_absolute()`, `#[cfg(not(unix))]` `path.to_string_lossy().starts_with('/')`) eklendi, `resolve_for_unix` buna bağlandı ve `unix_absolute_check_matches_posix_rules_cross_platform` birim testi eklendi.
 
-### F-02 (**P1 — DÜZELTİLDİ**): `ToolManager` Eşzamanlı `.tmp` Yarışı ve `BootstrapManager` Çift Başarısız İndirme Tekrarı
-- **Konum:** `crates/damla-app/src/tools/mod.rs`, `crates/damla-app/src/bootstrap.rs`
-- **Sorun:**
-  1. `ToolManager` içinde eşzamanlı araç indirme/güncelleme çağrılarını sıraya sokan bir kilit yoktu; açılıştaki günlük arka plan `yt-dlp` kontrolü ile Ayarlar → *Araçları Güncelle* (`check_tool_updates`) aynı anda çalışırsa aynı `bin/yt-dlp.tmp` dosyasına çakışarak yazıp SHA-256 hatasına yol açabiliyordu.
-  2. `BootstrapManager::ensure_ready` basit bir mutex kuyruğu kullanıyordu; çevrimdışı ortamda React 19 `StrictMode` çift bağlanmasında 1. çağrı zaman aşımıyla başarısız olunca bekleyen 2. çağrı sonucu paylaşmak yerine tüm ağı baştan tekrar deniyordu.
-- **Düzeltme:** `ToolManager`'a `op_lock: Arc<tokio::sync::Mutex<()>>` eklendi ve `check_and_update_all` iç kilitlenmeyi önleyen `*_unlocked` yardımcılarıyla bağlandı. `BootstrapManager::ensure_ready`, `tokio::sync::watch` tabanlı gerçek tek-uçuş (single-flight) paylaşımına geçirildi; eşzamanlı çağrılar hata durumunda bile aynı sonucu paylaşır, sonraki açık *Tekrar Dene* yeni deneme başlatır.
-- **Doğrulama:** `bootstrap::tests::ensure_ready_coalesces_concurrent_callers_even_on_failure` ve `tools::tests::full_mock_install_for_all_four_tools_and_daily_yt_dlp_update_guard` eşzamanlılık denetimi eklendi ve geçti.
-
-### F-03 (**P1 — DÜZELTİLDİ**): `capabilities/default.json` En Az Yetki İhlali ve Kullanılmayan Frontend Eklenti Bağımlılığı
-- **Konum:** `crates/damla-app/capabilities/default.json`, `ui/package.json`
-- **Sorun:**
-  1. Masaüstü bildirimleri yalnızca Rust tarafında (`ipc.rs::maybe_notify_completed`) gönderildiği halde `capabilities/default.json` içinde kullanılmayan 3 adet `notification:allow-*` webview yetkisi ve `ui/package.json` içinde kullanılmayan `@tauri-apps/plugin-notification` paketi vardı.
-  2. `opener:default`, webview'a keyfi dosya yolu için `opener:allow-reveal-item-in-dir` ve `mailto:`/`tel:`/`http://` URL yetkileri veriyordu; oysa frontend yalnızca *Açık Kaynak Lisansları* ekranındaki `https://` bağlantılarını açar (dosya oynatma ve klasörde gösterme doğrulamalı Rust IPC komutlarındadır).
-- **Düzeltme:** `capabilities/default.json` yalnızca `core:default`, `clipboard-manager:allow-read-text`, `dialog:allow-open` ve `https://*` kapsamlı `opener:allow-open-url` içerecek şekilde daraltıldı. Kullanılmayan `@tauri-apps/plugin-notification` paketi `ui/package.json` / `ui/package-lock.json`'dan kaldırıldı.
-- **Doğrulama:** `ipc::tests::capabilities_default_enforces_least_privilege_and_clipboard_read` birim testi eklendi ve geçti.
-
-### F-04 (**P1 — DÜZELTİLDİ**): `ipc.rs` İçinde Tokio Worker Thread'lerinde Bloklayıcı OS Kabuk / D-Bus Çağrıları
-- **Konum:** `crates/damla-app/src/ipc.rs` (`open_downloaded_file`, `reveal_downloaded_file`)
-- **Sorun:** `app.opener().reveal_item_in_dir(...)` (Linux'ta bloklayıcı `canonicalize` + D-Bus, Windows'ta bloklayıcı COM `SHOpenFolderAndSelectItems`) ve `app.opener().open_path(...)` doğrudan async Tokio işçi iş parçacıklarında çağrılıyordu.
-- **Düzeltme:** Her iki kabuk açma/klasörde gösterme çağrısı `tokio::task::spawn_blocking` içine taşındı.
-
-### F-05 (**P1 — DÜZELTİLDİ**): Frontend Durum Yarışları, Eklenti Hata Sızıntısı ve Akıllı Pano Bayat Bandı
-- **Konum:** `ui/src/App.tsx`, `ui/src/api.ts`, `ui/src/components/SettingsModal.tsx`, `ui/src/hooks/useSmartClipboard.ts`, `ui/src/components/DownloadRow.tsx`
-- **Sorun:**
-  1. `enqueue`/`resume`/`retry` IPC yanıtları, arka planda olay köprüsünden daha önce ulaşmış daha yeni `download-status`/`download-progress` durumunun üzerine eski `Queued` anlık görüntüsünü yazabiliyordu.
-  2. Ayarlar modalında hızlı ardışık tıklamalar (ör. Tema + Hız Sınırı) eski `settings` prop'unu kopyalayarak ilk değişikliği ezebiliyordu.
-  3. `pickDownloadFolder` / `openExternalUrl` Tauri eklenti hataları ham İngilizce teknik metin sızdırabiliyor veya yakalanmayan promise reddi üretebiliyordu.
-  4. `useSmartClipboard`, panoya URL olmayan bir metin kopyalanıp pencereye dönüldüğünde eski öneri bandını temizlemiyordu ve asenkron `readClipboardText()` dönüşünde `enabled`/sıra kontrolü yoktu.
-  5. Bootstrap hatasında *Tekrar Dene* tıklanınca `getBootstrapStatus()` eski `Failed` anlık görüntüsünü anlık olarak tekrar ekrana yansıtıyordu. Ayrıca önizleme `<img>` etiketinde `referrerPolicy="no-referrer"` eksikti.
-- **Düzeltme:** `upsertJob` IPC kaynaklı bayat yazmalara karşı zaman damgası ve durum ilerleme koruması kazandı; ayar güncellemeleri `settingsRef` + sıralı zincir ile kısmi yama (`Partial<AppSettings>`) üzerinden birleştirildi; eklenti hataları `api.ts` içinde jargonsuz Türkçeye çevrildi; `useSmartClipboard` iptal/sıra koruması ve URL olmayan pano temizliği eklendi; `runBootstrap(true)` doğrudan `ensureToolsReady()` çağıracak şekilde düzeltildi; `DownloadRow` görsellerine `referrerPolicy="no-referrer"` eklendi.
-
-### F-06 (**P2 — DÜZELTİLDİ**): `cargo fmt` Biçimlendirme Farkları
-- **Konum:** `crates/damla-app/src/bootstrap.rs`, `crates/damla-app/src/ipc.rs`, `crates/damla-app/src/tools/mod.rs`
-- **Düzeltme:** `cargo fmt --all` uygulandı ve `cargo fmt --all -- --check` sıfır farkla doğrulandı.
+### F-02 (**P1 — DÜZELTİLDİ**, Windows Platform Uyumsuzluğu): `tools/mod.rs` İçindeki 2 Birim Testi Windows'ta `#!/bin/sh` Çalıştırmaya Çalışıp Kırılıyordu
+- **Konum:** `crates/damla-app/src/tools/mod.rs:1054` ve `crates/damla-app/src/tools/mod.rs:1221`
+- **Kanıt:** `full_mock_install_for_all_four_tools_and_daily_yt_dlp_update_guard` ve `yt_dlp_updater_rejects_broken_binary_without_clobbering_working_install` testleri `#[cfg(unix)]` kısıtı olmadan sahte `yt-dlp` olarak POSIX `#!/bin/sh` betiği yazıp `Command::new(...).arg("--version")` ile çalıştırıyordu; Windows'ta `CreateProcessW` OS error `193` (`ERROR_BAD_EXE_FORMAT`) döndürerek her iki testi kırar.
+- **Kök Neden Düzeltmesi (`+69 / -0` satır, `0` üretim satırı değişikliği):** Yalnızca `#!/bin/sh` çalıştıran bu iki test ve bunlara özgü tar test yardımcıları/importları (`flate2`, `tar`, `xz2`, `build_tar_*`) `#[cfg(unix)]` ile işaretlendi (Windows'ta `clippy -D warnings` uyarısı üretmemesi için); ayrıca hem Linux hem Windows'ta çalışan `yt_dlp_windows_update_guard_and_sha256_match_work_cross_platform` birim testi eklendi.
 
 ---
 
-## 3. Otomatik Doğrulama Kapısı Çıktı Özeti (Nihai `PASS`)
-
-Tüm zorunlu doğrulama komutları ve `grep` taramaları düzeltmeler sonrası sıfır hata ve sıfır uyarıyla geçmiştir:
+## 4. Nihai Doğrulama Kapısı Çıktıları (`PASS`)
 
 - `cargo fmt --all -- --check` → **0 fark**
-- `cargo test --workspace` → **80 passed, 0 failed** *(1 ignored: canlı GitHub indirme testi)*
-  - `damla-app` birim testleri: **51 passed**
-  - `damla-app` entegrasyon testleri (`orchestrator_integration`): **12 passed**
-  - `damla-shared` birim testleri: **17 passed**
+- `cargo test --workspace` → **85 passed, 0 failed** *(11 ignored: canlı ağ E2E testleri)*
+  - `damla-app` birim testleri: **56 passed, 0 failed, 1 ignored**
+  - `damla-app` entegrasyon testleri (`orchestrator_integration`): **12 passed, 0 failed**
+  - `damla-app` canlı E2E paketi (`e2e_live`): **0 failed, 10 ignored** *(Faz A4'te 10/10 PASS doğrulanmış, bkz. `docs/E2E_VERIFICATION.md`)*
+  - `damla-shared` birim testleri: **17 passed, 0 failed**
 - `cargo clippy --workspace --all-targets -- -D warnings` → **0 hata, 0 uyarı**
 - `cd ui && npx tsc --noEmit && npm run build` → **0 hata, 0 uyarı**
-- `cargo build --workspace` → **0 hata, 0 uyarı**
-- `ui/src` & `ui/index.html` AI-Slop ve Teknik Jargon `grep` taramaları → **0 eşleşme**
+- `ui/src` & `ui/index.html` AI-Slop, 15 Yasaklı Teknik Jargon ve `setInterval`/`setTimeout` taramaları → **0 eşleşme**
 
-**Nihai Karar:** **PASS** — Faz A3 commit ve Faz A4'e geçiş için onaylandı.
+---
+
+## 5. Kısa Bilgi Notu (Koda Dokunulmayan `P2` Gözlem)
+- `crates/damla-app/src/engine/fs_output.rs:88-91`: `sanitize_filename_stem` Windows ayrılmış cihaz adlarını (`CON`, `NUL`, `AUX`, `PRN`, `COM1..9`, `LPT1..9`) tam eşleşmede `_` ile önekliyor; ileride `CON.2026` gibi ilk noktadan öncesi ayrılmış ad olan nadir başlıklar için ilk `.` öncesi parça da kontrol edilebilir (koda dokunulmadı).
+
+**Nihai Karar:** **PASS** — `v0.1-core` commit, tag ve Faz B1'e geçiş için onaylandı.

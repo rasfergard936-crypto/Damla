@@ -245,22 +245,27 @@ pub fn parse_yt_dlp_progress_line(line: &str) -> Option<ParsedProgress> {
 
 /// `N_m3u8DL-RE --no-ansi-color --ui-language en-US` ilerleme satırlarını paniksiz ayrıştırır.
 ///
-/// Örnek gerçek satırlar:
-/// `Vid 1920x1080 | 5000 Kbps ━━━━━ 45/100 45.00% 12.50MB/28.00MB 4.20MBps 00:00:04`
+/// Hem aralıklı hem de Spectre.Console'un bitişik sütun biçimini destekler:
+/// - `Vid 1920x1080 | 5000 Kbps ━━━━━ 45/100 45.00% 12.50MB/28.00MB 4.20MBps 00:00:04`
+/// - `Aud stream_6 | en | 6CH ━━━━━ 6/16 37.50% 2.41MB/6.42MB615.54KBps00:00:04`
+/// - `Vid 224x100 | 494 Kbps | 24 ━━━━━184/184 100.00%43.12MB - 00:00:00`
 pub fn parse_nm3u8dl_progress_line(line: &str) -> Option<ParsedProgress> {
     let trimmed = line.trim();
     if trimmed.is_empty() {
         return None;
     }
 
+    let normalized = normalize_nm3u8dl_progress_line(trimmed);
+
     let mut percent: Option<f64> = None;
     let mut segment_percent: Option<f64> = None;
     let mut downloaded_bytes: Option<u64> = None;
     let mut total_bytes: Option<u64> = None;
+    let mut standalone_size_bytes: Option<u64> = None;
     let mut speed_bytes_per_sec: Option<u64> = None;
     let mut eta_secs: Option<u64> = None;
 
-    for token in trimmed.split_whitespace() {
+    for token in normalized.split_whitespace() {
         let clean = token.trim_matches(|c: char| matches!(c, '[' | ']' | '(' | ')' | ',' | ';'));
         if clean.is_empty() {
             continue;
@@ -285,6 +290,14 @@ pub fn parse_nm3u8dl_progress_line(line: &str) -> Option<ParsedProgress> {
             continue;
         }
 
+        if (percent.is_some() || segment_percent.is_some())
+            && downloaded_bytes.is_none()
+            && let Some(single_bytes) = parse_human_bytes(clean)
+        {
+            standalone_size_bytes = Some(single_bytes);
+            continue;
+        }
+
         if let Some((done, total)) = parse_segment_fraction_token(clean)
             && total > 0
         {
@@ -297,6 +310,15 @@ pub fn parse_nm3u8dl_progress_line(line: &str) -> Option<ParsedProgress> {
 
         if let Some(secs) = parse_hms_duration_token(clean) {
             eta_secs = Some(secs);
+        }
+    }
+
+    if downloaded_bytes.is_none()
+        && let Some(single) = standalone_size_bytes
+    {
+        downloaded_bytes = Some(single);
+        if total_bytes.is_none() && percent.is_some_and(|p| p >= 99.99) {
+            total_bytes = Some(single);
         }
     }
 
@@ -325,17 +347,153 @@ pub fn parse_nm3u8dl_progress_line(line: &str) -> Option<ParsedProgress> {
     })
 }
 
+/// `N_m3u8DL-RE` ilerleme çubuğundaki bitişik sütunları (`━━━184/184`, `100.00%43.12MB`,
+/// `2.41MB/6.42MB615.54KBps00:00:04`, `-0.00Bps00:00:00`) güvenli şekilde boşlukla ayırır.
+fn normalize_nm3u8dl_progress_line(input: &str) -> String {
+    let mut base = String::with_capacity(input.len() + 16);
+    for ch in input.chars() {
+        if matches!(ch, '━' | '─' | '█' | '▒' | '░') {
+            base.push(' ');
+        } else {
+            base.push(ch);
+        }
+    }
+
+    let bytes = base.as_bytes();
+    let mut out = String::with_capacity(base.len() + 16);
+    let mut i = 0;
+
+    while i < bytes.len() {
+        let ch = base[i..].chars().next().unwrap_or(' ');
+        let ch_len = ch.len_utf8();
+
+        // 1) `%` hemen ardından boşluksuz karakter geliyorsa ayır (`100.00%43.12MB` -> `100.00% 43.12MB`).
+        if ch == '%' {
+            out.push('%');
+            i += 1;
+            if i < bytes.len() && !bytes[i].is_ascii_whitespace() {
+                out.push(' ');
+            }
+            continue;
+        }
+
+        // 2) Boş sütun yer tutucusu `-` hemen hız sütunuyla bitişikse ayır (`-0.00Bps` -> `- 0.00Bps`).
+        if ch == '-'
+            && (i == 0 || bytes[i - 1].is_ascii_whitespace())
+            && is_attached_speed_start(&base[i + 1..])
+        {
+            out.push('-');
+            out.push(' ');
+            i += 1;
+            continue;
+        }
+
+        // 3) Hız veya boyut biriminden hemen sonra rakam veya `-` geliyorsa ayır.
+        if i > 0 && bytes[i - 1].is_ascii_digit() {
+            if let Some(unit_len) = match_speed_unit_prefix(&base[i..]) {
+                out.push_str(&base[i..i + unit_len]);
+                i += unit_len;
+                if i < bytes.len() && (bytes[i].is_ascii_digit() || bytes[i] == b'-') {
+                    out.push(' ');
+                }
+                continue;
+            }
+            if let Some(unit_len) = match_size_unit_prefix(&base[i..]) {
+                let after = i + unit_len;
+                out.push_str(&base[i..after]);
+                i = after;
+                // `32.01MB/45.30MB` çiftini `/` noktasında bölme; ancak `45.30MB15.44MBps` veya `43.12MB-` noktasında ayır.
+                if i < bytes.len() && (bytes[i].is_ascii_digit() || bytes[i] == b'-') {
+                    out.push(' ');
+                }
+                continue;
+            }
+        }
+
+        out.push(ch);
+        i += ch_len;
+    }
+
+    out
+}
+
+fn match_speed_unit_prefix(rest: &str) -> Option<usize> {
+    const UNITS: &[&str] = &[
+        "gib/s", "mib/s", "kib/s", "gbps", "mbps", "kbps", "gb/s", "mb/s", "kb/s", "bps", "b/s",
+    ];
+    let lower_len = rest.len().min(6);
+    if !rest.is_char_boundary(lower_len) {
+        return None;
+    }
+    let head = rest[..lower_len].to_ascii_lowercase();
+    for unit in UNITS {
+        if head.starts_with(unit) {
+            let len = unit.len();
+            let next_is_alpha = rest
+                .as_bytes()
+                .get(len)
+                .is_some_and(u8::is_ascii_alphabetic);
+            if !next_is_alpha {
+                return Some(len);
+            }
+        }
+    }
+    None
+}
+
+fn match_size_unit_prefix(rest: &str) -> Option<usize> {
+    const UNITS: &[&str] = &["tib", "gib", "mib", "kib", "tb", "gb", "mb", "kb", "b"];
+    let lower_len = rest.len().min(4);
+    if !rest.is_char_boundary(lower_len) {
+        return None;
+    }
+    let head = rest[..lower_len].to_ascii_lowercase();
+    for unit in UNITS {
+        if head.starts_with(unit) {
+            let len = unit.len();
+            let next_is_alpha = rest
+                .as_bytes()
+                .get(len)
+                .is_some_and(u8::is_ascii_alphabetic);
+            if !next_is_alpha {
+                return Some(len);
+            }
+        }
+    }
+    None
+}
+
+fn is_attached_speed_start(rest: &str) -> bool {
+    let bytes = rest.as_bytes();
+    let mut idx = 0;
+    let mut has_digit = false;
+    while idx < bytes.len() && (bytes[idx].is_ascii_digit() || bytes[idx] == b'.') {
+        if bytes[idx].is_ascii_digit() {
+            has_digit = true;
+        }
+        idx += 1;
+    }
+    has_digit && match_speed_unit_prefix(&rest[idx..]).is_some()
+}
+
 /// Alt süreç satırının birleştirme / dönüştürme aşamasına geçildiğini gösterip göstermediğini belirler.
 pub fn is_merging_status_line(line: &str) -> bool {
     let lower = line.to_ascii_lowercase();
+    // `N_m3u8DL-RE` indirme başlamadan önce bilgi uyarısı basar:
+    // "WARN : MuxAfterDone is detected, binary merging is automatically enabled"
+    // Bu satır henüz birleştirme aşamasına geçildiğini göstermez.
+    if lower.contains("automatically enabled") || lower.contains("muxafterdone is detected") {
+        return false;
+    }
     lower.contains("[merger]")
         || lower.contains("[extractaudio]")
         || lower.contains("[videoremuxer]")
         || lower.contains("[fixup")
         || lower.contains("[embedsubtitle]")
         || lower.contains("start muxing")
-        || lower.contains("binary merging")
+        || lower.contains("binary merging...")
         || lower.contains("merging ")
+        || lower.contains("muxing to ")
         || lower.contains("muxing ")
 }
 
@@ -580,6 +738,28 @@ mod tests {
         // Normal INFO log satırı progress sayılmamalı
         let info = "16:30:53.552 INFO : Extracted, there are 4 streams, with 2 basic streams";
         assert_eq!(parse_nm3u8dl_progress_line(info), None);
+
+        // Gerçek N_m3u8DL-RE v0.6.0-beta bitişik sütun biçimleri
+        let glued = "Aud stream_6 | en | 6CH ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━   6/16 37.50% 2.41MB/6.42MB615.54KBps00:00:04";
+        let g = parse_nm3u8dl_progress_line(glued).expect("bitişik sütunlar ayrıştırılmalı");
+        assert!((g.percent.expect("pct") - 37.5).abs() < 0.01);
+        assert!(g.downloaded_bytes.expect("dl") > 2_400_000);
+        assert!(g.total_bytes.expect("tot") > 6_400_000);
+        assert!(g.speed_bytes_per_sec.expect("spd") > 600_000);
+        assert_eq!(g.eta_secs, Some(4));
+
+        let done_glued = "Vid 224x100 | 494 Kbps | 24 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━184/184 100.00%43.12MB - 00:00:00";
+        let dg = parse_nm3u8dl_progress_line(done_glued).expect("100% bitişik sütun");
+        assert!((dg.percent.expect("pct") - 100.0).abs() < 0.01);
+        assert!(dg.downloaded_bytes.expect("dl") > 45_000_000);
+        assert_eq!(dg.total_bytes, dg.downloaded_bytes);
+        assert!(dg.is_finished);
+
+        let init_dash =
+            "Vid 192x144 | 482 Kbps  ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━ 1/16 6.25% -0.00Bps00:00:00";
+        let id = parse_nm3u8dl_progress_line(init_dash).expect("başlangıç -0.00Bps satırı");
+        assert!((id.percent.expect("pct") - 6.25).abs() < 0.01);
+        assert_eq!(id.eta_secs, Some(0));
     }
 
     #[test]
@@ -661,6 +841,16 @@ mod tests {
         ));
         assert!(is_merging_status_line(
             "16:31:00.100 INFO : Start muxing..."
+        ));
+        assert!(is_merging_status_line(
+            "12:22:58.578 INFO : Binary merging..."
+        ));
+        assert!(is_merging_status_line(
+            "12:22:58.591 WARN : Muxing to media.MUX.mp4"
+        ));
+        // İndirme başlangıcındaki uyarı satırı erken `Merging` tetiklememeli
+        assert!(!is_merging_status_line(
+            "12:22:57.632 WARN : MuxAfterDone is detected, binary merging is automatically enabled"
         ));
         assert!(!is_merging_status_line(
             "PROG|downloading|100|1000|NA|50|18"

@@ -40,6 +40,10 @@ Bu belge, **Faz A2** indirme motoru sarmalayıcıları yazılmadan önce Linux x
      - `--drop-subtitle all` altyazıyı dışladı (`EXIT=0`).
      - `-dv ".*" -sa best` yalnızca ses akışını seçti (`EXIT=0`).
      - `-sv 'res="1280x720":for=best' -sa best` tam olarak `1280x720` video + sesi seçti (`EXIT=0`).
+5. **Faz A4 Gerçek Borulanmış `stdout` Bulgusu (`TERM` / `LINES` / `COLUMNS` ve Satırsız Akış):**
+   - `N_m3u8DL-RE v0.6.0-beta` (`Spectre.Console`), `stdout` borulandığında ve `TERM=dumb` veya `LINES`/`COLUMNS` tanımsız olduğunda `LiveRenderable.RemoveRange` (`System.ArgumentException`, `SIGABRT`) ile çöker.
+   - **Karar:** Her `N_m3u8DL-RE` alt sürecine `TERM=xterm-256color`, `LINES=40`, `COLUMNS=160` ortam değişkenleri verilir; ayrıca `--no-ansi-color` ile satır sonu (`\n`/`\r`) olmadan basılan canlı ilerleme ve `Binary merging...`/`Muxing to ...` çıktıları `StreamFraming::LineOrConsoleFrames` çerçeve ayırıcısı ve bitişik sütun normalleştiricisiyle ayrıştırılır.
+   - İndirme başında basılan `WARN : MuxAfterDone is detected, binary merging is automatically enabled` uyarısı erken `Birleştiriliyor` durumuna geçilmemesi için dışlanır.
 
 ### Doğrulanmış `N_m3u8DL-RE` Bayrak Tablosu
 

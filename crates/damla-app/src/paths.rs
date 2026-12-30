@@ -59,7 +59,7 @@ impl AppPaths {
         download_dir: Option<PathBuf>,
     ) -> Result<Self, PathsError> {
         let data_dir = match xdg_data_home {
-            Some(xdg) if !xdg.as_os_str().is_empty() && xdg.is_absolute() => xdg.join("damla"),
+            Some(xdg) if !xdg.as_os_str().is_empty() && is_unix_absolute(&xdg) => xdg.join("damla"),
             _ => home_dir
                 .as_ref()
                 .map(|h| h.join(".local").join("share").join("damla"))
@@ -151,6 +151,17 @@ impl AppPaths {
         {
             self.bin_dir.join(base_name)
         }
+    }
+}
+
+fn is_unix_absolute(path: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        path.is_absolute()
+    }
+    #[cfg(not(unix))]
+    {
+        path.to_string_lossy().starts_with('/')
     }
 }
 
@@ -255,6 +266,14 @@ mod tests {
             paths.data_dir,
             PathBuf::from("/home/alice/.local/share/damla")
         );
+    }
+
+    #[test]
+    fn unix_absolute_check_matches_posix_rules_cross_platform() {
+        assert!(is_unix_absolute(Path::new("/custom/xdg")));
+        assert!(!is_unix_absolute(Path::new("relative/xdg")));
+        assert!(!is_unix_absolute(Path::new(r"C:\Users\Alice")));
+        assert!(!is_unix_absolute(Path::new("")));
     }
 
     #[test]
