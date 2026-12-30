@@ -133,6 +133,10 @@ pub fn run() {
             let startup_consumer = bridge_inbox.clone();
             let startup_orchestrator = orchestrator.clone();
             let startup_logger = logger.clone();
+            let poll_db = db.clone();
+            let poll_consumer = bridge_inbox.clone();
+            let poll_tools = tools.clone();
+            let poll_logger = logger.clone();
             let tray_orchestrator = orchestrator.clone();
             let tray_processes = processes_for_setup.clone();
             let signal_registry = processes_for_setup.clone();
@@ -165,6 +169,36 @@ pub fn run() {
                     startup_orchestrator.pump_queue().await;
                 });
             }
+
+            // DBus / single-instance sinyali kaçırılsa bile `bridge_inbox`'ta bekleyen tarayıcı
+            // isteklerini düşük maliyetli hafif kontrolle (~1.5s) yakalayan güvenlik ağı.
+            let poll_app_handle = app.handle().clone();
+            tauri::async_runtime::spawn(async move {
+                let mut ticker = tokio::time::interval(std::time::Duration::from_millis(1500));
+                ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                ticker.tick().await;
+                loop {
+                    ticker.tick().await;
+                    let pending = match poll_db.count_pending_bridge_inbox_items().await {
+                        Ok(count) => count,
+                        Err(_) => continue,
+                    };
+                    if pending == 0 {
+                        continue;
+                    }
+                    match poll_consumer.drain_if_tools_ready(&poll_tools).await {
+                        Ok(report) if !report.enqueued_job_ids.is_empty() => {
+                            tray::focus_main_window(&poll_app_handle);
+                        }
+                        Ok(_) => {}
+                        Err(err) => {
+                            poll_logger
+                                .error(None, format!("köprü kutusu periyodik işlenemedi: {err}"))
+                                .await;
+                        }
+                    }
+                }
+            });
 
             if let Err(err) = tray::setup_tray(app.handle(), tray_orchestrator, tray_processes) {
                 tracing::warn!("Sistem tepsisi ikonu oluşturulamadı: {err}");

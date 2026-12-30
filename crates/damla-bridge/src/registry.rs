@@ -17,7 +17,8 @@ use crate::cli::normalize_extension_id;
 /// Manifest dosya adı (`com.damla.bridge.json`).
 pub const MANIFEST_FILE_NAME: &str = "com.damla.bridge.json";
 
-/// Linux tarayıcı yapılandırma dizinleri (`~/.config/<rel>/NativeMessagingHosts/com.damla.bridge.json`).
+/// Linux temel tarayıcı yapılandırma dizinleri (`~/.config/<rel>/NativeMessagingHosts/com.damla.bridge.json`).
+/// Temiz (hiç tarayıcı profili bulunmayan) ortamlarda bu 4 varsayılan hedefe yazılır.
 pub const UNIX_BROWSER_DIRS: &[(&str, &str)] = &[
     ("google-chrome", "google-chrome"),
     ("chromium", "chromium"),
@@ -25,7 +26,27 @@ pub const UNIX_BROWSER_DIRS: &[(&str, &str)] = &[
     ("brave", "BraveSoftware/Brave-Browser"),
 ];
 
-/// Windows `HKCU` NativeMessagingHosts kayıt defteri anahtarları (Chrome, Edge, Chromium ve Brave).
+/// Linux ek Chromium tabanlı tarayıcı ve kanal dizinleri (yalnızca diskte mevcutsa kayıt yapılır).
+pub const UNIX_EXTRA_BROWSER_DIRS: &[(&str, &str)] = &[
+    ("google-chrome-beta", "google-chrome-beta"),
+    ("google-chrome-unstable", "google-chrome-unstable"),
+    ("chromium-browser", "chromium-browser"),
+    ("microsoft-edge-beta", "microsoft-edge-beta"),
+    ("microsoft-edge-dev", "microsoft-edge-dev"),
+    ("brave-beta", "BraveSoftware/Brave-Browser-Beta"),
+    ("brave-nightly", "BraveSoftware/Brave-Browser-Nightly"),
+    ("brave-origin", "BraveSoftware/Brave-Origin"),
+    ("brave-origin-beta", "BraveSoftware/Brave-Origin-Beta"),
+    ("brave-origin-nightly", "BraveSoftware/Brave-Origin-Nightly"),
+    ("vivaldi", "vivaldi"),
+    ("vivaldi-snapshot", "vivaldi-snapshot"),
+    ("opera", "opera"),
+    ("opera-beta", "opera-beta"),
+    ("opera-developer", "opera-developer"),
+    ("thorium", "thorium"),
+];
+
+/// Windows `HKCU` NativeMessagingHosts kayıt defteri anahtarları (Chrome, Edge, Chromium, Brave, Brave Origin ve Vivaldi).
 pub const WINDOWS_BROWSER_REGISTRY_KEYS: &[(&str, &str)] = &[
     (
         "google-chrome",
@@ -42,6 +63,22 @@ pub const WINDOWS_BROWSER_REGISTRY_KEYS: &[(&str, &str)] = &[
     (
         "brave",
         r"Software\BraveSoftware\Brave-Browser\NativeMessagingHosts\com.damla.bridge",
+    ),
+    (
+        "brave-beta",
+        r"Software\BraveSoftware\Brave-Browser-Beta\NativeMessagingHosts\com.damla.bridge",
+    ),
+    (
+        "brave-nightly",
+        r"Software\BraveSoftware\Brave-Browser-Nightly\NativeMessagingHosts\com.damla.bridge",
+    ),
+    (
+        "brave-origin",
+        r"Software\BraveSoftware\Brave-Origin\NativeMessagingHosts\com.damla.bridge",
+    ),
+    (
+        "vivaldi",
+        r"Software\Vivaldi\NativeMessagingHosts\com.damla.bridge",
     ),
 ];
 
@@ -446,20 +483,19 @@ pub fn register_in_unix_config_root_with_persistent_dir(
     let manifest = NativeHostManifest::new(binary_path.clone(), allowed_origins.clone());
     let json_bytes = serde_json::to_vec_pretty(&manifest)?;
 
-    let existing_browsers: Vec<(&str, &str)> = UNIX_BROWSER_DIRS
-        .iter()
-        .copied()
-        .filter(|(_, rel)| config_root.join(rel).is_dir())
-        .collect();
+    let existing_browsers = discover_existing_unix_browsers(config_root);
 
-    let targets: &[(&str, &str)] = if existing_browsers.is_empty() {
+    let targets: Vec<(String, String)> = if existing_browsers.is_empty() {
         UNIX_BROWSER_DIRS
+            .iter()
+            .map(|(name, rel)| ((*name).to_owned(), (*rel).to_owned()))
+            .collect()
     } else {
-        &existing_browsers
+        existing_browsers
     };
 
     let mut written_locations = Vec::with_capacity(targets.len());
-    for (_, rel) in targets {
+    for (_, rel) in &targets {
         let manifest_path = unix_manifest_path(config_root, rel);
         write_file_atomic(&manifest_path, &json_bytes).map_err(|source| RegistryError::Io {
             path: manifest_path.to_string_lossy().into_owned(),
@@ -479,8 +515,8 @@ pub fn register_in_unix_config_root_with_persistent_dir(
 /// Linux / Unix: Verilen yapılandırma kökünde (`~/.config`) mevcut tarayıcı dizinlerine
 /// `com.damla.bridge.json` manifestini atomik `.tmp` rename ile kurar.
 ///
-/// Desteklenen tarayıcı klasörlerinden en az biri mevcutsa yalnızca mevcut olanlara kurulur;
-/// henüz hiçbiri oluşmamışsa (temiz ortam) tüm 4 desteklenen tarayıcı için kurulur.
+/// Desteklenen tarayıcı klasörlerinden en az biri mevcutsa mevcut tüm Chromium/Brave/Origin/Vivaldi/Opera
+/// kanallarına kurulur; hiçbiri henüz oluşmamışsa (temiz ortam) temel 4 tarayıcı için kurulur.
 pub fn register_in_unix_config_root(
     config_root: &Path,
     bridge_binary: &Path,
@@ -489,14 +525,14 @@ pub fn register_in_unix_config_root(
     register_in_unix_config_root_with_persistent_dir(config_root, bridge_binary, None, extension_id)
 }
 
-/// Linux / Unix: Desteklenen 4 tarayıcı dizinindeki tüm `com.damla.bridge.json` manifestlerini kaldırır.
+/// Linux / Unix: Desteklenen tüm tarayıcı dizinlerindeki `com.damla.bridge.json` manifestlerini kaldırır.
 pub fn unregister_in_unix_config_root(
     config_root: &Path,
 ) -> Result<UnregisterReport, RegistryError> {
     let mut removed_locations = Vec::new();
 
-    for (_, rel) in UNIX_BROWSER_DIRS {
-        let manifest_path = unix_manifest_path(config_root, rel);
+    for (_, rel) in discover_all_known_unix_browsers(config_root) {
+        let manifest_path = unix_manifest_path(config_root, &rel);
         match fs::remove_file(&manifest_path) {
             Ok(()) => removed_locations.push(manifest_path.to_string_lossy().into_owned()),
             Err(err) if err.kind() == io::ErrorKind::NotFound => {}
@@ -515,20 +551,21 @@ pub fn unregister_in_unix_config_root(
     })
 }
 
-/// Linux / Unix: 4 tarayıcı için kayıt durumunu ve kayıtlı `damla-bridge` ikilisinin
-/// diskte gerçekten var olduğunu sorgular.
+/// Linux / Unix: Temel ve mevcut ek Chromium/Brave/Origin tarayıcıları için kayıt durumunu
+/// ve kayıtlı `damla-bridge` ikilisinin diskte gerçekten var olduğunu sorgular.
 pub fn registration_status_in_unix_config_root(config_root: &Path) -> RegistrationStatus {
-    let mut browsers = Vec::with_capacity(UNIX_BROWSER_DIRS.len());
+    let targets = discover_status_unix_browsers(config_root);
+    let mut browsers = Vec::with_capacity(targets.len());
     let mut any_valid = false;
 
-    for (browser_name, rel) in UNIX_BROWSER_DIRS {
-        let manifest_path = unix_manifest_path(config_root, rel);
+    for (browser_name, rel) in targets {
+        let manifest_path = unix_manifest_path(config_root, &rel);
         let validation = validate_manifest_file(&manifest_path);
         if validation.valid {
             any_valid = true;
         }
         browsers.push(BrowserRegistrationEntry {
-            browser: (*browser_name).to_owned(),
+            browser: browser_name,
             location: manifest_path.to_string_lossy().into_owned(),
             registered: validation.valid,
             binary_path: validation.binary_path,
@@ -548,6 +585,86 @@ pub fn is_registered_in_unix_config_root(config_root: &Path) -> bool {
     registration_status_in_unix_config_root(config_root).registered
 }
 
+fn push_unique_unix_browser(targets: &mut Vec<(String, String)>, name: String, rel: String) {
+    if !targets.iter().any(|(_, existing_rel)| existing_rel == &rel) {
+        targets.push((name, rel));
+    }
+}
+
+/// `BraveSoftware/` altındaki tüm mevcut Brave kanallarını (`Brave-Browser`, `Brave-Origin`,
+/// `Brave-Browser-Beta`, özel kanallar vb.) dinamik olarak keşfeder.
+fn discover_dynamic_brave_dirs(config_root: &Path) -> Vec<(String, String)> {
+    let brave_root = config_root.join("BraveSoftware");
+    let Ok(entries) = fs::read_dir(&brave_root) else {
+        return Vec::new();
+    };
+
+    let mut found = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_dir() {
+            continue;
+        }
+        let Some(dir_name) = entry.file_name().to_str().map(str::to_owned) else {
+            continue;
+        };
+        if dir_name.starts_with('.') || dir_name.eq_ignore_ascii_case("Crash Reports") {
+            continue;
+        }
+        let rel = format!("BraveSoftware/{dir_name}");
+        let label = dir_name.to_ascii_lowercase();
+        found.push((label, rel));
+    }
+    found.sort_by(|a, b| a.1.cmp(&b.1));
+    found
+}
+
+fn discover_existing_unix_browsers(config_root: &Path) -> Vec<(String, String)> {
+    let mut targets = Vec::new();
+    for (name, rel) in UNIX_BROWSER_DIRS
+        .iter()
+        .chain(UNIX_EXTRA_BROWSER_DIRS.iter())
+    {
+        if config_root.join(rel).is_dir() {
+            push_unique_unix_browser(&mut targets, (*name).to_owned(), (*rel).to_owned());
+        }
+    }
+    for (name, rel) in discover_dynamic_brave_dirs(config_root) {
+        push_unique_unix_browser(&mut targets, name, rel);
+    }
+    targets
+}
+
+fn discover_all_known_unix_browsers(config_root: &Path) -> Vec<(String, String)> {
+    let mut targets = Vec::new();
+    for (name, rel) in UNIX_BROWSER_DIRS
+        .iter()
+        .chain(UNIX_EXTRA_BROWSER_DIRS.iter())
+    {
+        push_unique_unix_browser(&mut targets, (*name).to_owned(), (*rel).to_owned());
+    }
+    for (name, rel) in discover_dynamic_brave_dirs(config_root) {
+        push_unique_unix_browser(&mut targets, name, rel);
+    }
+    targets
+}
+
+fn discover_status_unix_browsers(config_root: &Path) -> Vec<(String, String)> {
+    let mut targets = Vec::new();
+    for (name, rel) in UNIX_BROWSER_DIRS {
+        push_unique_unix_browser(&mut targets, (*name).to_owned(), (*rel).to_owned());
+    }
+    for (name, rel) in UNIX_EXTRA_BROWSER_DIRS {
+        if config_root.join(rel).is_dir() || unix_manifest_path(config_root, rel).is_file() {
+            push_unique_unix_browser(&mut targets, (*name).to_owned(), (*rel).to_owned());
+        }
+    }
+    for (name, rel) in discover_dynamic_brave_dirs(config_root) {
+        push_unique_unix_browser(&mut targets, name, rel);
+    }
+    targets
+}
+
 fn unix_manifest_path(config_root: &Path, browser_rel: &str) -> PathBuf {
     config_root
         .join(browser_rel)
@@ -556,8 +673,8 @@ fn unix_manifest_path(config_root: &Path, browser_rel: &str) -> PathBuf {
 }
 
 fn first_existing_unix_origins(config_root: &Path) -> Vec<String> {
-    for (_, rel) in UNIX_BROWSER_DIRS {
-        let validation = validate_manifest_file(&unix_manifest_path(config_root, rel));
+    for (_, rel) in discover_all_known_unix_browsers(config_root) {
+        let validation = validate_manifest_file(&unix_manifest_path(config_root, &rel));
         if !validation.allowed_origins.is_empty() {
             return validation.allowed_origins;
         }

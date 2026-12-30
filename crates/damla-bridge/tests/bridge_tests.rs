@@ -445,6 +445,12 @@ fn windows_verbatim_prefix_stripping_registry_keys_and_breakaway_flags() {
             &r"Software\BraveSoftware\Brave-Browser\NativeMessagingHosts\com.damla.bridge"
         )
     );
+    assert!(
+        keys.contains(
+            &r"Software\BraveSoftware\Brave-Origin\NativeMessagingHosts\com.damla.bridge"
+        )
+    );
+    assert!(keys.contains(&r"Software\Vivaldi\NativeMessagingHosts\com.damla.bridge"));
 
     // Windows wakeup bayrakları birincilde CREATE_BREAKAWAY_FROM_JOB içerir, yedekte içermez.
     let (primary, fallback) = windows_wakeup_creation_flags();
@@ -613,6 +619,75 @@ fn unix_registration_in_clean_config_root_installs_all_four_browsers() {
         refreshed.allowed_origins,
         vec!["chrome-extension://bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb/".to_owned()]
     );
+}
+
+#[test]
+fn unix_registration_discovers_brave_origin_vivaldi_and_custom_brave_channels() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let config_root = tmp.path().join("config");
+    let bin_path = tmp.path().join("damla-bridge");
+    fs::write(&bin_path, b"fake-bin").expect("bin");
+
+    // Brave Origin, Vivaldi ve gelecekteki özel bir BraveSoftware kanalı oluştur.
+    fs::create_dir_all(config_root.join("BraveSoftware/Brave-Origin")).expect("brave origin");
+    fs::create_dir_all(config_root.join("BraveSoftware/Brave-Custom")).expect("brave custom");
+    fs::create_dir_all(config_root.join("vivaldi")).expect("vivaldi");
+
+    let report = register_in_unix_config_root(
+        &config_root,
+        &bin_path,
+        Some("bcemiddgafhljkibhlcblbkekpiffhem"),
+    )
+    .expect("register");
+    assert_eq!(report.written_locations.len(), 3);
+
+    let origin_manifest = config_root
+        .join("BraveSoftware/Brave-Origin/NativeMessagingHosts")
+        .join(MANIFEST_FILE_NAME);
+    let custom_manifest = config_root
+        .join("BraveSoftware/Brave-Custom/NativeMessagingHosts")
+        .join(MANIFEST_FILE_NAME);
+    let vivaldi_manifest = config_root
+        .join("vivaldi/NativeMessagingHosts")
+        .join(MANIFEST_FILE_NAME);
+    assert!(origin_manifest.is_file());
+    assert!(custom_manifest.is_file());
+    assert!(vivaldi_manifest.is_file());
+
+    let status = registration_status_in_unix_config_root(&config_root);
+    assert!(status.registered);
+    assert!(
+        status
+            .browsers
+            .iter()
+            .any(|b| b.browser == "brave-origin" && b.registered)
+    );
+    assert!(
+        status
+            .browsers
+            .iter()
+            .any(|b| b.browser == "vivaldi" && b.registered)
+    );
+    assert!(
+        status
+            .browsers
+            .iter()
+            .any(|b| b.browser == "brave-custom" && b.registered)
+    );
+
+    // Kimlik vermeden yenileme Brave Origin manifestindeki origin'i korumalı.
+    let refreshed = register_in_unix_config_root(&config_root, &bin_path, None).expect("refresh");
+    assert_eq!(
+        refreshed.allowed_origins,
+        vec!["chrome-extension://bcemiddgafhljkibhlcblbkekpiffhem/".to_owned()]
+    );
+
+    let unreg = unregister_in_unix_config_root(&config_root).expect("unregister");
+    assert_eq!(unreg.removed_locations.len(), 3);
+    assert!(!origin_manifest.exists());
+    assert!(!custom_manifest.exists());
+    assert!(!vivaldi_manifest.exists());
+    assert!(!is_registered_in_unix_config_root(&config_root));
 }
 
 #[test]
