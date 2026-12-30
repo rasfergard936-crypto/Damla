@@ -8,7 +8,7 @@ use std::time::Duration;
 
 static TEMP_FILE_SEQ: AtomicU64 = AtomicU64::new(0);
 
-use damla_shared::{NATIVE_HOST_DESCRIPTION, NATIVE_HOST_NAME};
+use damla_shared::{NATIVE_HOST_DESCRIPTION, NATIVE_HOST_NAME, default_extension_origin};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -448,12 +448,15 @@ fn build_allowed_origins(
         return Ok(vec![format!("chrome-extension://{normalized}/")]);
     }
 
-    let valid_existing = filter_valid_origins(existing_origins);
-    if !valid_existing.is_empty() {
-        return Ok(valid_existing);
+    // Sabit MV3 eklenti kimliği her zaman otomatik dahil edilir; varsa önceden kayıtlı
+    // geçerli özel kökenler de bozulmadan korunur (kod kopyala-yapıştır gerekmez).
+    let mut origins = vec![default_extension_origin()];
+    for origin in filter_valid_origins(existing_origins) {
+        if !origins.contains(&origin) {
+            origins.push(origin);
+        }
     }
-
-    Err(RegistryError::MissingExtensionId)
+    Ok(origins)
 }
 
 /// Linux / Unix: Verilen yapılandırma kökünde (`~/.config`) mevcut tarayıcı dizinlerine

@@ -1,5 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 
@@ -43,6 +44,26 @@ test("manifest.json is valid MV3 with required permissions, MAIN world page-hook
     assert.ok(iconRel, `icon ${size} must be defined`);
     assert.ok(fs.existsSync(path.join(EXT_DIR, iconRel)), `icon file ${iconRel} must exist`);
   }
+
+  // Deterministic MV3 `key` must match DEFAULT_EXTENSION_ID in crates/damla-shared/src/bridge.rs
+  assert.equal(typeof manifest.key, "string", "manifest.json must include deterministic public key");
+  const keyDer = Buffer.from(manifest.key, "base64");
+  const digest = crypto.createHash("sha256").update(keyDer).digest().subarray(0, 16);
+  let derivedId = "";
+  for (const b of digest) {
+    derivedId += String.fromCharCode(97 + (b >> 4)) + String.fromCharCode(97 + (b & 0x0f));
+  }
+  const sharedBridgeRs = fs.readFileSync(
+    path.resolve(EXT_DIR, "../crates/damla-shared/src/bridge.rs"),
+    "utf8",
+  );
+  const match = sharedBridgeRs.match(/DEFAULT_EXTENSION_ID:\s*&str\s*=\s*"([a-p]{32})"/);
+  assert.ok(match, "DEFAULT_EXTENSION_ID constant must exist in damla-shared/src/bridge.rs");
+  assert.equal(
+    derivedId,
+    match[1],
+    "manifest.json key hash must exactly match DEFAULT_EXTENSION_ID for zero-code auto-connect",
+  );
 });
 
 test("popup.html and popup.css obey MV3 CSP, zero-jargon, and anti-AI-slop rules", () => {

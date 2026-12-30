@@ -5,11 +5,8 @@
   const connectionStatusEl = document.getElementById("connection-status");
   const connectionTextEl = document.getElementById("connection-text");
   const setupNoticeEl = document.getElementById("setup-notice");
-  const extensionIdValueEl = document.getElementById("extension-id-value");
-  const copyIdBtn = document.getElementById("copy-id-btn");
   const feedbackEl = document.getElementById("feedback");
 
-  let popupState = null;
   let sendingInFlight = false;
   let othersExpanded = false;
   const sentKeys = new Set();
@@ -24,7 +21,7 @@
     feedbackEl.className = isError ? "feedback error" : "feedback success";
   }
 
-  function updateConnectionHeader(connected, extensionId) {
+  function updateConnectionHeader(connected) {
     if (connected) {
       connectionStatusEl.className = "conn-status connected";
       connectionTextEl.textContent = "Bağlı";
@@ -32,7 +29,6 @@
     } else {
       connectionStatusEl.className = "conn-status";
       connectionTextEl.textContent = "Bağlı değil";
-      extensionIdValueEl.textContent = extensionId || chrome.runtime.id || "";
       setupNoticeEl.classList.remove("hidden");
     }
   }
@@ -72,7 +68,7 @@
           buttonEl.disabled = true;
           buttonEl.textContent = "Damla'ya gönderildi";
           setFeedback(response.message || "Damla'ya gönderildi.", false);
-          updateConnectionHeader(true, popupState?.extensionId);
+          updateConnectionHeader(true);
           window.setTimeout(() => {
             sentKeys.delete(key);
             buttonEl.disabled = false;
@@ -94,7 +90,7 @@
         buttonEl.disabled = false;
         buttonEl.textContent = idleLabel;
         if (response.notConnected) {
-          updateConnectionHeader(false, popupState?.extensionId);
+          updateConnectionHeader(false);
         }
         setFeedback(response.message || "İndirme isteği iletilemedi.", true);
       },
@@ -133,8 +129,7 @@
   }
 
   function renderPopup(state) {
-    popupState = state;
-    updateConnectionHeader(Boolean(state?.bridgeConnected), state?.extensionId);
+    updateConnectionHeader(Boolean(state?.bridgeConnected));
     clearElement(contentEl);
 
     if (!state || state.mode === "unsupported") {
@@ -267,24 +262,6 @@
       : "Bu sayfada henüz video algılanmadı. Videoyu oynatıp tekrar açın.";
     contentEl.appendChild(emptyEl);
   }
-
-  copyIdBtn.addEventListener("click", () => {
-    const idText = extensionIdValueEl.textContent || chrome.runtime.id || "";
-    if (!idText) {
-      return;
-    }
-    navigator.clipboard
-      .writeText(idText)
-      .then(() => {
-        copyIdBtn.textContent = "Kopyalandı";
-        window.setTimeout(() => {
-          copyIdBtn.textContent = "Kopyala";
-        }, 1800);
-      })
-      .catch(() => {
-        setFeedback("Kimlik panoya kopyalanamadı.", true);
-      });
-  });
 
   chrome.runtime.sendMessage({ type: "DAMLA_GET_POPUP_STATE" }, (state) => {
     if (chrome.runtime.lastError) {

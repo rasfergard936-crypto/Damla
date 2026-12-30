@@ -2,6 +2,7 @@
   "manifest_version": 3,
   "name": "Damla",
   "version": "0.1.0",
+  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEA+0UDSAUnsw317UkTMyuDJwrT8stGiRxM9BqD6Zh5dIJ7uwXTw7juuUTD6SUGl68gGg8k55aMgEFgprJsowymCAiQEifd/pWk4uFQ4MWuWomIDvJjrgYSy+ErBP7GcynHEizxy39szyb7dX1P+Gc4i1ecrnQF21VoUo6gUW70u2d1+NkWs0xKdLweBI5dLmpNir2kfXM4ioZOTfUw5sSvkQHsM9uPVzualAWqEaNHmzUbS1Z9Aq63RNC75JCf2OjxRqib95jmf7u8sPwLYisK8DqgJWtkl1L5kmnn9OhPPDlWVNPy6z1QhebSjm+oCVvXoEMjukuqvq+B/OhUuBqQmwIDAQAB",
   "description": "Web sayfalarındaki videoları tek tıkla Damla masaüstü uygulamasına gönderir.",
   "icons": {
     "16": "icons/icon-16.png",

@@ -130,9 +130,11 @@ pub fn run() {
                 bootstrap.spawn_daily_update_once(tools.clone(), db.clone(), logger.clone());
             }
 
+            let startup_paths = paths.clone();
             let startup_consumer = bridge_inbox.clone();
             let startup_orchestrator = orchestrator.clone();
             let startup_logger = logger.clone();
+            let bridge_autoreg_logger = logger.clone();
             let poll_db = db.clone();
             let poll_consumer = bridge_inbox.clone();
             let poll_tools = tools.clone();
@@ -141,6 +143,33 @@ pub fn run() {
             let tray_processes = processes_for_setup.clone();
             let signal_registry = processes_for_setup.clone();
             let signal_orchestrator = orchestrator.clone();
+
+            // Her açılışta kurulu tüm tarayıcılara köprüyü kod istemeden otomatik bağla.
+            tauri::async_runtime::spawn(async move {
+                match tokio::task::spawn_blocking(move || {
+                    bridge_setup::ensure_browser_extension_registered(&startup_paths)
+                })
+                .await
+                {
+                    Ok(Ok(_)) => {}
+                    Ok(Err(err)) => {
+                        bridge_autoreg_logger
+                            .warn(
+                                None,
+                                format!("otomatik tarayıcı köprü kaydı atlandı: {err}"),
+                            )
+                            .await;
+                    }
+                    Err(err) => {
+                        bridge_autoreg_logger
+                            .warn(
+                                None,
+                                format!("otomatik tarayıcı köprü görevi hatası: {err}"),
+                            )
+                            .await;
+                    }
+                }
+            });
 
             app.manage(Arc::new(AppState {
                 paths,

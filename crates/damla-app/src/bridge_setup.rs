@@ -138,16 +138,28 @@ pub fn inspect_browser_extension_status(paths: &AppPaths) -> BrowserExtensionSta
     summarize_registration_status(&status, bridge_available)
 }
 
-/// Verilen 32 karakterli eklenti kimliğiyle tarayıcı bağlantısını kurar veya onarır.
+/// Tarayıcı eklentisi köprüsünü kullanıcıdan hiçbir kod istemeden mevcut tüm tarayıcılara
+/// otomatik olarak kaydeder veya onarır.
 ///
 /// Linux AppImage içinden çalışılıyorsa (`damla-bridge` `/tmp/.mount_...` altındaysa) önce
 /// kalıcı `<data_dir>/bin/damla-bridge` (`~/.local/share/damla/bin/damla-bridge`) yoluna
 /// `0o755` izinle atomik olarak kopyalar ve tarayıcı yapılandırmasına o kalıcı yolu yazar.
+pub fn ensure_browser_extension_registered(
+    paths: &AppPaths,
+) -> Result<BrowserExtensionStatus, String> {
+    register_browser_extension(paths, None)
+}
+
+/// Tarayıcı bağlantısını kurar veya onarır. `raw_extension_id` boş/`None` ise sabit eklenti
+/// kimliğiyle doğrudan otomatik bağlanır.
 pub fn register_browser_extension(
     paths: &AppPaths,
-    raw_extension_id: &str,
+    raw_extension_id: Option<&str>,
 ) -> Result<BrowserExtensionStatus, String> {
-    let extension_id = validate_extension_id(raw_extension_id)?;
+    let extension_id = match raw_extension_id.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(raw) => Some(validate_extension_id(raw)?),
+        None => None,
+    };
 
     let current_exe = std::env::current_exe().ok();
     let Some(bridge_bin) = discover_bridge_binary(current_exe.as_deref(), &paths.bin_dir) else {
@@ -156,16 +168,22 @@ pub fn register_browser_extension(
 
     persist_app_launcher_path(paths);
 
-    register_for_binary_with_persistent_dir(&bridge_bin, &paths.bin_dir, Some(&extension_id))
+    register_for_binary_with_persistent_dir(&bridge_bin, &paths.bin_dir, extension_id.as_deref())
         .map_err(|_| {
-            "Tarayıcı bağlantısı kaydedilemedi. Lütfen izinleri kontrol edip tekrar deneyin."
-                .to_owned()
-        })?;
+        "Tarayıcı bağlantısı kaydedilemedi. Lütfen izinleri kontrol edip tekrar deneyin.".to_owned()
+    })?;
 
     let status = registration_status();
     let mut summary = summarize_registration_status(&status, true);
     if summary.connected {
-        summary.message = "Tarayıcı eklentisi başarıyla bağlandı.".to_owned();
+        summary.message = if summary.browsers_registered > 1 {
+            format!(
+                "Tarayıcı eklentisi bağlandı ({} tarayıcı).",
+                summary.browsers_registered
+            )
+        } else {
+            "Tarayıcı eklentisi bağlandı.".to_owned()
+        };
     }
     Ok(summary)
 }

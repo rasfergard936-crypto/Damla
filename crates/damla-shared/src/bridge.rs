@@ -15,6 +15,15 @@ pub const NATIVE_HOST_NAME: &str = "com.damla.bridge";
 /// Native Messaging manifest açıklaması.
 pub const NATIVE_HOST_DESCRIPTION: &str = "Damla Masaüstü İndirici Köprüsü";
 
+/// Damla MV3 tarayıcı eklentisinin `manifest.json` `"key"` alanından deterministik olarak
+/// türetilen sabit 32 karakterlik eklenti kimliği (tüm işletim sistemlerinde ve tüm klasörlerde aynıdır).
+pub const DEFAULT_EXTENSION_ID: &str = "kplgfkniakfcheogkfhhdjiedfhecjkb";
+
+/// Varsayılan Damla MV3 tarayıcı eklentisinin `chrome-extension://.../` kökeni.
+pub fn default_extension_origin() -> String {
+    format!("chrome-extension://{DEFAULT_EXTENSION_ID}/")
+}
+
 /// Chrome Native Messaging protokolü Host → Eklenti azami yanıt boyutu (kesin 1 MiB).
 pub const MAX_HOST_RESPONSE_BYTES: usize = 1_048_576;
 

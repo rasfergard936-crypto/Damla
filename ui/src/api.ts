@@ -131,10 +131,10 @@ export async function getBrowserExtensionStatus(): Promise<BrowserExtensionStatu
 }
 
 export async function registerBrowserExtension(
-  extensionId: string,
+  extensionId?: string,
 ): Promise<BrowserExtensionStatus> {
   return invoke<BrowserExtensionStatus>("register_browser_extension", {
-    extensionId,
+    extensionId: extensionId ?? null,
   });
 }
 

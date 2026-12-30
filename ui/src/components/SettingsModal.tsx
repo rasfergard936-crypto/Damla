@@ -65,7 +65,6 @@ export function SettingsModal({
   const [showLicenses, setShowLicenses] = useState(false);
   const [licenses, setLicenses] = useState<OpenSourceLicense[]>([]);
   const [extStatus, setExtStatus] = useState<BrowserExtensionStatus | null>(null);
-  const [extIdInput, setExtIdInput] = useState("");
   const [extBusy, setExtBusy] = useState(false);
   const [extFeedback, setExtFeedback] = useState<string | null>(null);
   const [extFeedbackError, setExtFeedbackError] = useState(false);
@@ -86,9 +85,6 @@ export function SettingsModal({
           return;
         }
         setExtStatus(status);
-        if (status.extension_id) {
-          setExtIdInput((prev) => (prev.trim().length === 0 ? status.extension_id ?? "" : prev));
-        }
       })
       .catch(() => {});
 
@@ -161,25 +157,12 @@ export function SettingsModal({
   };
 
   const handleRegisterExtension = async () => {
-    const cleaned = extIdInput
-      .trim()
-      .toLowerCase()
-      .replace(/^chrome-extension:\/\//, "")
-      .replace(/\/+$/, "");
-
-    if (!/^[a-p]{32}$/.test(cleaned)) {
-      setExtFeedback("Eklenti kimliği 32 küçük harften (a-p) oluşmalıdır.");
-      setExtFeedbackError(true);
-      return;
-    }
-
     setExtBusy(true);
     setExtFeedback(null);
     setExtFeedbackError(false);
     try {
-      const updated = await registerBrowserExtension(cleaned);
+      const updated = await registerBrowserExtension();
       setExtStatus(updated);
-      setExtIdInput(updated.extension_id ?? cleaned);
       setExtFeedback(updated.message);
       setExtFeedbackError(false);
     } catch (err) {
@@ -344,38 +327,12 @@ export function SettingsModal({
             <ol className="space-y-1 text-xs leading-relaxed text-[var(--damla-text-secondary)]">
               <li>1. İndirdiğiniz eklenti arşivini bir klasöre çıkarın.</li>
               <li>
-                2. Tarayıcınızda uzantılar sayfasını açıp Geliştirici Modu&apos;nu etkinleştirin ve
-                &quot;Paketsiz öğe yükle&quot; ile klasörü seçin.
-              </li>
-              <li>
-                3. Oluşan 32 karakterli Eklenti Kimliğini aşağıya yapıştırıp &quot;Bağla / Onar&quot;
-                düğmesine basın.
+                2. Tarayıcınızda uzantılar sayfasını açıp Geliştirici Modu ile klasörü yükleyin;
+                bağlantı otomatik kurulur.
               </li>
             </ol>
 
-            <div className="flex items-center gap-2">
-              <input
-                type="text"
-                value={extIdInput}
-                onChange={(event) => {
-                  setExtIdInput(event.target.value);
-                  if (extFeedback) {
-                    setExtFeedback(null);
-                  }
-                }}
-                onKeyDown={(event) => {
-                  if (event.key === "Enter" && !extBusy) {
-                    event.preventDefault();
-                    void handleRegisterExtension();
-                  }
-                }}
-                placeholder="32 karakterli eklenti kimliği"
-                aria-label="Eklenti Kimliği"
-                spellCheck={false}
-                autoComplete="off"
-                maxLength={64}
-                className="h-8 min-w-0 flex-1 rounded-md border border-[var(--damla-border)] bg-[var(--damla-bg)] px-2.5 font-mono text-xs text-[var(--damla-text)] placeholder:font-sans placeholder:text-[var(--damla-text-secondary)] focus:border-[var(--damla-text)] focus:outline-none tabular-nums"
-              />
+            <div className="flex items-center justify-end">
               <button
                 type="button"
                 disabled={extBusy}
@@ -383,7 +340,7 @@ export function SettingsModal({
                 className="inline-flex h-8 shrink-0 cursor-pointer items-center gap-1.5 rounded-md border border-[var(--damla-border)] bg-[var(--damla-surface)] px-3 text-xs font-medium text-[var(--damla-text)] transition-colors hover:bg-[var(--damla-bg)] disabled:cursor-not-allowed disabled:opacity-50"
               >
                 <Link2 className="h-3.5 w-3.5" strokeWidth={1.75} />
-                {extBusy ? "Bağlanıyor..." : "Bağla / Onar"}
+                {extBusy ? "Yenileniyor..." : "Bağlantıyı Yenile"}
               </button>
             </div>
 

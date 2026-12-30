@@ -441,14 +441,15 @@ pub async fn get_browser_extension_status(
 #[tauri::command]
 pub async fn register_browser_extension(
     state: State<'_, Arc<AppState>>,
-    extension_id: String,
+    extension_id: Option<String>,
 ) -> Result<BrowserExtensionStatus, String> {
     let paths = state.paths.clone();
     let logger = state.logger.clone();
-    let result =
-        tokio::task::spawn_blocking(move || register_browser_extension_impl(&paths, &extension_id))
-            .await
-            .map_err(|_| "Tarayıcı bağlantısı kaydedilemedi.".to_owned())?;
+    let result = tokio::task::spawn_blocking(move || {
+        register_browser_extension_impl(&paths, extension_id.as_deref())
+    })
+    .await
+    .map_err(|_| "Tarayıcı bağlantısı kaydedilemedi.".to_owned())?;
 
     if let Err(ref err) = result {
         logger

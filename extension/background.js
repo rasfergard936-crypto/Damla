@@ -642,7 +642,7 @@ async function handleSendToDamla(req) {
       return {
         ok: false,
         notConnected: true,
-        message: "Damla masaüstü uygulaması bağlı değil. Ayarlar → Tarayıcı Eklentisi ekranından bağlayın.",
+        message: "Damla masaüstü uygulaması bağlı değil. Damla uygulamasını bir kez açıp tekrar deneyin.",
       };
     }
 

@@ -613,12 +613,35 @@ fn unix_registration_in_clean_config_root_installs_all_four_browsers() {
     assert_eq!(report.written_locations.len(), UNIX_BROWSER_DIRS.len());
     assert!(is_registered_in_unix_config_root(&config_root));
 
-    // Kimlik vermeden tekrar `--register` mevcut `allowed_origins` listesini korumalı.
+    // Kimlik vermeden tekrar `--register` sabit varsayılan kimliği ve mevcut `allowed_origins` listesini korumalı.
     let refreshed = register_in_unix_config_root(&config_root, &bin_path, None).expect("refresh");
-    assert_eq!(
-        refreshed.allowed_origins,
-        vec!["chrome-extension://bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb/".to_owned()]
+    assert!(
+        refreshed
+            .allowed_origins
+            .contains(&damla_shared::default_extension_origin())
     );
+    assert!(
+        refreshed
+            .allowed_origins
+            .contains(&"chrome-extension://bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb/".to_owned())
+    );
+}
+
+#[test]
+fn unix_registration_without_extension_id_succeeds_automatically_in_clean_root() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let config_root = tmp.path().join("fresh-config");
+    let bin_path = tmp.path().join("damla-bridge");
+    fs::write(&bin_path, b"fake-bin").expect("bin");
+
+    // Kullanıcıdan hiçbir kimlik kodu istemeden temiz ortamda otomatik kayıt yapılabilmeli.
+    let report = register_in_unix_config_root(&config_root, &bin_path, None).expect("auto-reg");
+    assert_eq!(report.written_locations.len(), UNIX_BROWSER_DIRS.len());
+    assert_eq!(
+        report.allowed_origins,
+        vec![damla_shared::default_extension_origin()]
+    );
+    assert!(is_registered_in_unix_config_root(&config_root));
 }
 
 #[test]
@@ -675,11 +698,17 @@ fn unix_registration_discovers_brave_origin_vivaldi_and_custom_brave_channels() 
             .any(|b| b.browser == "brave-custom" && b.registered)
     );
 
-    // Kimlik vermeden yenileme Brave Origin manifestindeki origin'i korumalı.
+    // Kimlik vermeden yenileme hem sabit varsayılan kimliği hem Brave Origin manifestindeki mevcut origin'i korumalı.
     let refreshed = register_in_unix_config_root(&config_root, &bin_path, None).expect("refresh");
-    assert_eq!(
-        refreshed.allowed_origins,
-        vec!["chrome-extension://bcemiddgafhljkibhlcblbkekpiffhem/".to_owned()]
+    assert!(
+        refreshed
+            .allowed_origins
+            .contains(&damla_shared::default_extension_origin())
+    );
+    assert!(
+        refreshed
+            .allowed_origins
+            .contains(&"chrome-extension://bcemiddgafhljkibhlcblbkekpiffhem/".to_owned())
     );
 
     let unreg = unregister_in_unix_config_root(&config_root).expect("unregister");
