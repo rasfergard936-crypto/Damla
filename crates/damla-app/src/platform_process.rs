@@ -361,27 +361,23 @@ impl ProcessRegistry {
         }
     }
 
-    /// Linux/Unix sistemlerde `SIGINT` ve `SIGTERM` sinyallerini bekler,
-    /// tüm alt süreç gruplarını (`SIGTERM -> 2s -> SIGKILL`) temizler ve `on_shutdown` çağırır.
+    /// Linux/Unix sistemlerde `SIGINT` veya `SIGTERM` sinyallerinden biri gelene kadar bekler.
     #[cfg(unix)]
-    pub async fn wait_and_terminate_on_signal<F>(&self, on_shutdown: F)
-    where
-        F: FnOnce() + Send + 'static,
-    {
+    pub async fn wait_for_shutdown_signal(&self) -> bool {
         use tokio::signal::unix::{SignalKind, signal};
 
         let mut sigint = match signal(SignalKind::interrupt()) {
             Ok(s) => s,
             Err(err) => {
                 tracing::warn!("SIGINT yakalayıcı kurulamadı: {err}");
-                return;
+                return false;
             }
         };
         let mut sigterm = match signal(SignalKind::terminate()) {
             Ok(s) => s,
             Err(err) => {
                 tracing::warn!("SIGTERM yakalayıcı kurulamadı: {err}");
-                return;
+                return false;
             }
         };
 
@@ -393,26 +389,33 @@ impl ProcessRegistry {
                 tracing::info!("SIGTERM alındı; tüm alt süreç grupları sonlandırılıyor");
             }
         }
-
-        self.terminate_all_async().await;
-        on_shutdown();
+        true
     }
 
-    /// Windows sistemlerde Ctrl+C kapanışını bekler ve tüm Job Object süreç ağaçlarını temizler.
+    /// Windows sistemlerde Ctrl+C kapanış sinyalini bekler.
     #[cfg(windows)]
+    pub async fn wait_for_shutdown_signal(&self) -> bool {
+        match tokio::signal::ctrl_c().await {
+            Ok(()) => {
+                tracing::info!("Ctrl+C alındı; tüm alt süreç ağaçları sonlandırılıyor");
+                true
+            }
+            Err(err) => {
+                tracing::warn!("Ctrl+C yakalayıcı kurulamadı: {err}");
+                false
+            }
+        }
+    }
+
+    /// Platform kapanış sinyallerini bekler, tüm alt süreç gruplarını veya Job Object
+    /// ağaçlarını temizler ve `on_shutdown` çağırır.
     pub async fn wait_and_terminate_on_signal<F>(&self, on_shutdown: F)
     where
         F: FnOnce() + Send + 'static,
     {
-        match tokio::signal::ctrl_c().await {
-            Ok(()) => {
-                tracing::info!("Ctrl+C alındı; tüm alt süreç ağaçları sonlandırılıyor");
-                self.terminate_all_async().await;
-                on_shutdown();
-            }
-            Err(err) => {
-                tracing::warn!("Ctrl+C yakalayıcı kurulamadı: {err}");
-            }
+        if self.wait_for_shutdown_signal().await {
+            self.terminate_all_async().await;
+            on_shutdown();
         }
     }
 

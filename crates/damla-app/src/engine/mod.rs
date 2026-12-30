@@ -10,6 +10,7 @@ pub mod stream_runner;
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -134,6 +135,7 @@ pub struct DownloadOrchestrator {
     min_free_disk_bytes: u64,
     events_tx: broadcast::Sender<OrchestratorEvent>,
     queue_state: Arc<Mutex<QueueState>>,
+    shutting_down: Arc<AtomicBool>,
 }
 
 impl DownloadOrchestrator {
@@ -179,7 +181,43 @@ impl DownloadOrchestrator {
             min_free_disk_bytes,
             events_tx,
             queue_state: Arc::new(Mutex::new(QueueState::default())),
+            shutting_down: Arc::new(AtomicBool::new(false)),
         }
+    }
+
+    /// Uygulama kapanışı başlatıldığında kuyruğu dondurur ve çalışan tüm işlere
+    /// `Pause` sinyali gönderir. Böylece alt süreçler sonlandırılırken hiçbir iş
+    /// hatalı (`Failed`) işaretlenmez, `work_dir` korunur ve Rota 1 → Rota 2 fallback
+    /// ile yeni yetim süreç başlatılmaz.
+    pub fn begin_shutdown(&self) {
+        self.shutting_down.store(true, Ordering::Release);
+        let guard = self.queue_state.lock().unwrap_or_else(|e| e.into_inner());
+        for handle in guard.running.values() {
+            let _ = handle.control_tx.send(JobControlSignal::Pause);
+        }
+    }
+
+    /// Kapanış modunu etkinleştirir ve çalışan işçi görevlerinin `Paused` durumunu
+    /// güvenle kaydetmesini en fazla `timeout` kadar bekler.
+    pub async fn shutdown_and_pause_all(&self, timeout: Duration) {
+        self.begin_shutdown();
+        let waiters: Vec<watch::Receiver<bool>> = {
+            let guard = self.queue_state.lock().unwrap_or_else(|e| e.into_inner());
+            guard.running.values().map(|h| h.done_rx.clone()).collect()
+        };
+        if waiters.is_empty() {
+            return;
+        }
+        let _ = tokio::time::timeout(timeout, async move {
+            for mut rx in waiters {
+                let _ = rx.wait_for(|&done| done).await;
+            }
+        })
+        .await;
+    }
+
+    fn is_shutting_down(&self) -> bool {
+        self.shutting_down.load(Ordering::Acquire)
     }
 
     pub fn subscribe(&self) -> broadcast::Receiver<OrchestratorEvent> {
@@ -506,6 +544,10 @@ impl DownloadOrchestrator {
 
     /// Boş slot oldukça `Sırada` durumundaki işleri en fazla `max_concurrent` (2) eşzamanlılıkla başlatır.
     pub async fn pump_queue(&self) {
+        if self.is_shutting_down() {
+            return;
+        }
+
         let queued_jobs = match self.db.list_queued_jobs_fifo().await {
             Ok(jobs) => jobs,
             Err(err) => {
@@ -517,6 +559,9 @@ impl DownloadOrchestrator {
         };
 
         for job in queued_jobs {
+            if self.is_shutting_down() {
+                break;
+            }
             let maybe_channels = {
                 let mut guard = self.queue_state.lock().unwrap_or_else(|e| e.into_inner());
                 if guard.running.len() >= self.max_concurrent {
@@ -750,7 +795,13 @@ impl DownloadOrchestrator {
                         classification,
                         details,
                     } => {
-                        if classification.is_drm {
+                        if self.is_shutting_down()
+                            || *control_rx.borrow() == JobControlSignal::Pause
+                        {
+                            Err(WorkerAbort::Interrupted(JobControlSignal::Pause))
+                        } else if *control_rx.borrow() == JobControlSignal::Cancel {
+                            Err(WorkerAbort::Interrupted(JobControlSignal::Cancel))
+                        } else if classification.is_drm {
                             self.logger
                                 .info(
                                     Some(job_id),
@@ -857,6 +908,11 @@ impl DownloadOrchestrator {
                 self.handle_interruption(job_id, &work_dir, sig).await;
                 return;
             }
+            Err(WorkerAbort::Failed(_)) if self.is_shutting_down() => {
+                self.handle_interruption(job_id, &work_dir, JobControlSignal::Pause)
+                    .await;
+                return;
+            }
             Err(WorkerAbort::Failed(code)) => {
                 self.fail_job(job_id, code).await;
                 return;
@@ -864,6 +920,11 @@ impl DownloadOrchestrator {
         };
 
         // 5. Ortak Çıkış Garantisi: Birleştirme / Kurtarma / Zorunlu `ffprobe` Doğrulaması.
+        if self.is_shutting_down() {
+            self.handle_interruption(job_id, &work_dir, JobControlSignal::Pause)
+                .await;
+            return;
+        }
         let sig_before_merge = *control_rx.borrow();
         if sig_before_merge != JobControlSignal::Running {
             self.handle_interruption(job_id, &work_dir, sig_before_merge)
@@ -909,6 +970,11 @@ impl DownloadOrchestrator {
                 self.handle_interruption(job_id, &work_dir, sig).await;
                 return;
             }
+            Err(_) if self.is_shutting_down() => {
+                self.handle_interruption(job_id, &work_dir, JobControlSignal::Pause)
+                    .await;
+                return;
+            }
             Err(err) => {
                 self.logger
                     .error(
@@ -923,6 +989,11 @@ impl DownloadOrchestrator {
         };
 
         // 6. Atomik Benzersiz Dosya Adı Rezervasyonu (`create_new(true)`) + Güvenli Taşıma.
+        if self.is_shutting_down() {
+            self.handle_interruption(job_id, &work_dir, JobControlSignal::Pause)
+                .await;
+            return;
+        }
         let sig_before_deliver = *control_rx.borrow();
         if sig_before_deliver != JobControlSignal::Running {
             self.handle_interruption(job_id, &work_dir, sig_before_deliver)

@@ -1,16 +1,21 @@
 #![deny(unsafe_code)]
 
+pub mod bootstrap;
 pub mod db;
 pub mod engine;
+pub mod ipc;
+pub mod licenses;
 pub mod logging;
 pub mod paths;
 pub mod platform_process;
 pub mod tools;
+pub mod tray;
 
 use std::sync::Arc;
 
 use tauri::Manager;
 
+use crate::bootstrap::BootstrapManager;
 use crate::db::Database;
 use crate::engine::DownloadOrchestrator;
 use crate::logging::AppLogger;
@@ -18,7 +23,7 @@ use crate::paths::AppPaths;
 use crate::platform_process::ProcessRegistry;
 use crate::tools::ToolManager;
 
-/// Faz A1–A2 çekirdek uygulama durumu.
+/// Faz A1–A3 çekirdek uygulama durumu.
 pub struct AppState {
     pub paths: AppPaths,
     pub db: Database,
@@ -26,6 +31,7 @@ pub struct AppState {
     pub tools: ToolManager,
     pub logger: AppLogger,
     pub orchestrator: DownloadOrchestrator,
+    pub bootstrap: BootstrapManager,
 }
 
 #[forbid(unsafe_code)]
@@ -43,9 +49,30 @@ pub fn run() {
     let processes_for_events = processes.clone();
 
     let app = tauri::Builder::default()
+        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
+            tray::focus_main_window(app);
+        }))
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_clipboard_manager::init())
         .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_notification::init())
+        .invoke_handler(tauri::generate_handler![
+            ipc::get_bootstrap_status,
+            ipc::ensure_tools_ready,
+            ipc::check_tool_updates,
+            ipc::list_downloads,
+            ipc::enqueue_download,
+            ipc::pause_download,
+            ipc::resume_download,
+            ipc::cancel_download,
+            ipc::retry_download,
+            ipc::remove_download,
+            ipc::open_downloaded_file,
+            ipc::reveal_downloaded_file,
+            ipc::get_settings,
+            ipc::save_settings,
+            ipc::get_open_source_licenses,
+        ])
         .setup(move |app| {
             let paths =
                 AppPaths::resolve().map_err(|e| Box::new(e) as Box<dyn std::error::Error>)?;
@@ -74,14 +101,34 @@ pub fn run() {
                 logger.clone(),
             );
 
+            let initial_ready = tauri::async_runtime::block_on(tools.all_tools_present());
+            let bootstrap = BootstrapManager::new(initial_ready);
+            if initial_ready {
+                bootstrap.spawn_daily_update_once(tools.clone(), db.clone(), logger.clone());
+            }
+
+            ipc::spawn_orchestrator_event_bridge(app.handle().clone(), orchestrator.clone());
+
+            if let Err(err) = tray::setup_tray(
+                app.handle(),
+                orchestrator.clone(),
+                processes_for_setup.clone(),
+            ) {
+                tracing::warn!("Sistem tepsisi ikonu oluşturulamadı: {err}");
+            }
+
             let app_handle = app.handle().clone();
             let signal_registry = processes_for_setup.clone();
+            let signal_orchestrator = orchestrator.clone();
             tauri::async_runtime::spawn(async move {
-                signal_registry
-                    .wait_and_terminate_on_signal(move || {
-                        app_handle.exit(0);
-                    })
-                    .await;
+                if signal_registry.wait_for_shutdown_signal().await {
+                    signal_orchestrator.begin_shutdown();
+                    signal_registry.terminate_all_async().await;
+                    signal_orchestrator
+                        .shutdown_and_pause_all(std::time::Duration::from_millis(500))
+                        .await;
+                    app_handle.exit(0);
+                }
             });
 
             app.manage(Arc::new(AppState {
@@ -91,6 +138,7 @@ pub fn run() {
                 tools,
                 logger,
                 orchestrator,
+                bootstrap,
             }));
             Ok(())
         })
@@ -105,11 +153,14 @@ pub fn run() {
         }
     };
 
-    app.run(move |_app_handle, event| {
+    app.run(move |app_handle, event| {
         if matches!(
             event,
             tauri::RunEvent::ExitRequested { .. } | tauri::RunEvent::Exit
         ) {
+            if let Some(state) = app_handle.try_state::<Arc<AppState>>() {
+                state.orchestrator.begin_shutdown();
+            }
             processes_for_events.terminate_all_blocking();
         }
     });

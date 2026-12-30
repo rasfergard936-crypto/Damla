@@ -7,6 +7,7 @@ pub mod github;
 
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
@@ -189,6 +190,28 @@ pub struct InstalledFfmpegPair {
     pub archive_sha256: String,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ManagedToolSlot {
+    YtDlp,
+    Deno,
+    Nm3u8dlRe,
+    FfmpegPair,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ToolStepStage {
+    Downloading,
+    Verifying,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ToolBootstrapProgress {
+    pub completed_count: usize,
+    pub total_missing: usize,
+    pub overall_percent: f64,
+    pub stage: ToolStepStage,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum YtDlpUpdateOutcome {
     SkippedRecentlyChecked,
@@ -209,6 +232,7 @@ pub struct ToolManager {
     endpoints: ToolEndpoints,
     client: Client,
     processes: ProcessRegistry,
+    op_lock: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl ToolManager {
@@ -239,6 +263,7 @@ impl ToolManager {
             endpoints,
             client,
             processes,
+            op_lock: Arc::new(tokio::sync::Mutex::new(())),
         })
     }
 
@@ -268,29 +293,201 @@ impl ToolManager {
         self.paths.bin_dir.join(ffprobe)
     }
 
-    /// 4 çekirdek aracın tümünü eksikse indirip SHA-256 ile doğrulayarak kurar.
-    pub async fn ensure_all_tools(&self, db: Option<&Database>) -> Result<(), ToolError> {
-        tokio::fs::create_dir_all(&self.paths.bin_dir).await?;
-
+    /// Eksik olan çekirdek araç yuvalarını döndürür.
+    pub async fn missing_tools(&self) -> Vec<ManagedToolSlot> {
+        let mut missing = Vec::with_capacity(4);
         if !is_file_async(&self.yt_dlp_path()).await {
-            self.install_or_update_yt_dlp(db, Utc::now()).await?;
+            missing.push(ManagedToolSlot::YtDlp);
         }
         if !is_file_async(&self.deno_path()).await {
-            self.install_deno(db).await?;
+            missing.push(ManagedToolSlot::Deno);
         }
         if !is_file_async(&self.nm3u8dl_path()).await {
-            self.install_nm3u8dl(db).await?;
+            missing.push(ManagedToolSlot::Nm3u8dlRe);
         }
         if !is_file_async(&self.ffmpeg_path()).await || !is_file_async(&self.ffprobe_path()).await {
-            self.install_ffmpeg_pair(db).await?;
+            missing.push(ManagedToolSlot::FfmpegPair);
+        }
+        missing
+    }
+
+    /// 4 çekirdek aracın tamamının diskte mevcut olup olmadığını döndürür.
+    pub async fn all_tools_present(&self) -> bool {
+        self.missing_tools().await.is_empty()
+    }
+
+    /// 4 çekirdek aracın tümünü eksikse indirip SHA-256 ile doğrulayarak kurar.
+    pub async fn ensure_all_tools(&self, db: Option<&Database>) -> Result<(), ToolError> {
+        self.ensure_all_tools_with_progress(db, |_| {}).await
+    }
+
+    /// 4 çekirdek araçtan eksik olanları ilerleme geri bildirimiyle indirip SHA-256 ile doğrular.
+    pub async fn ensure_all_tools_with_progress<F>(
+        &self,
+        db: Option<&Database>,
+        on_progress: F,
+    ) -> Result<(), ToolError>
+    where
+        F: Fn(ToolBootstrapProgress) + Send + Sync,
+    {
+        let _op_guard = self.op_lock.lock().await;
+        tokio::fs::create_dir_all(&self.paths.bin_dir).await?;
+
+        let missing = self.missing_tools().await;
+        let total = missing.len();
+        if total == 0 {
+            return Ok(());
+        }
+
+        for (idx, slot) in missing.into_iter().enumerate() {
+            let report = |stage: ToolStepStage, local_fraction: f64| {
+                let clamped = local_fraction.clamp(0.0, 1.0);
+                let overall = ((idx as f64 + clamped) / total as f64) * 100.0;
+                on_progress(ToolBootstrapProgress {
+                    completed_count: idx,
+                    total_missing: total,
+                    overall_percent: overall.clamp(0.0, 100.0),
+                    stage,
+                });
+            };
+
+            report(ToolStepStage::Downloading, 0.0);
+            match slot {
+                ManagedToolSlot::YtDlp => {
+                    self.install_or_update_yt_dlp_with_progress(db, Utc::now(), &report)
+                        .await?;
+                }
+                ManagedToolSlot::Deno => {
+                    self.install_deno_with_progress(db, &report).await?;
+                }
+                ManagedToolSlot::Nm3u8dlRe => {
+                    self.install_nm3u8dl_with_progress(db, &report).await?;
+                }
+                ManagedToolSlot::FfmpegPair => {
+                    self.install_ffmpeg_pair_with_progress(db, &report).await?;
+                }
+            }
+
+            on_progress(ToolBootstrapProgress {
+                completed_count: idx + 1,
+                total_missing: total,
+                overall_percent: (((idx + 1) as f64 / total as f64) * 100.0).clamp(0.0, 100.0),
+                stage: ToolStepStage::Verifying,
+            });
         }
 
         Ok(())
     }
 
+    /// 4 çekirdek aracın tamamını SHA-256 / sürüm özeti üzerinden denetler ve yalnızca
+    /// eksik veya yeni sürümü bulunanları günceller. Güncellenen bileşen sayısını döndürür.
+    pub async fn check_and_update_all(&self, db: &Database) -> Result<usize, ToolError> {
+        let _op_guard = self.op_lock.lock().await;
+        tokio::fs::create_dir_all(&self.paths.bin_dir).await?;
+        let mut updated = 0usize;
+
+        // 1) yt-dlp: zorunlu güncelleme denetimi (SHA-256 + --version + .bak rollback; -U yasak).
+        if matches!(
+            self.update_yt_dlp_if_due_unlocked(db, Utc::now(), true)
+                .await?,
+            YtDlpUpdateOutcome::Updated { .. }
+        ) {
+            updated += 1;
+        }
+
+        // 2) deno: .sha256sum özetini kayıtlı özetle karşılaştır.
+        let deno_archive = self.platform.deno_archive_name();
+        let deno_base = self.endpoints.deno_base_url.trim_end_matches('/');
+        let deno_sum_text = self
+            .fetch_text(&format!("{deno_base}/{deno_archive}.sha256sum"))
+            .await?;
+        let deno_expected = parse_deno_checksum(&deno_sum_text, Some(deno_archive))?;
+        let deno_meta = db.get_tool_metadata(ToolId::Deno).await?;
+        let deno_up_to_date = is_file_async(&self.deno_path()).await
+            && deno_meta
+                .as_ref()
+                .and_then(|m| m.sha256.as_deref())
+                .is_some_and(|s| s == deno_expected);
+        if deno_up_to_date {
+            if let Some(mut meta) = deno_meta {
+                let now = Utc::now();
+                meta.last_checked_at = Some(now);
+                meta.updated_at = now;
+                db.upsert_tool_metadata(meta).await?;
+            }
+        } else {
+            self.install_deno_with_progress(Some(db), &|_, _| {})
+                .await?;
+            updated += 1;
+        }
+
+        // 3) N_m3u8DL-RE: GitHub API asset digest özetini karşılaştır.
+        let release: GitHubRelease = self
+            .fetch_json(&self.endpoints.nm3u8dl_latest_api_url)
+            .await?;
+        let selected = select_nm3u8dl_asset(&release, self.platform)?;
+        let re_meta = db.get_tool_metadata(ToolId::Nm3u8dlRe).await?;
+        let re_up_to_date = is_file_async(&self.nm3u8dl_path()).await
+            && re_meta
+                .as_ref()
+                .and_then(|m| m.sha256.as_deref())
+                .is_some_and(|s| s == selected.sha256);
+        if re_up_to_date {
+            if let Some(mut meta) = re_meta {
+                let now = Utc::now();
+                meta.last_checked_at = Some(now);
+                meta.updated_at = now;
+                db.upsert_tool_metadata(meta).await?;
+            }
+        } else {
+            self.install_nm3u8dl_with_progress(Some(db), &|_, _| {})
+                .await?;
+            updated += 1;
+        }
+
+        // 4) ffmpeg + ffprobe: checksums.sha256 özetini karşılaştır.
+        let ff_archive = self.platform.ffmpeg_archive_name();
+        let ff_base = self.endpoints.ffmpeg_base_url.trim_end_matches('/');
+        let ff_sums = self
+            .fetch_text(&format!("{ff_base}/checksums.sha256"))
+            .await?;
+        let ff_expected = parse_sha256sums_for_file(&ff_sums, ff_archive)?;
+        let ff_meta = db.get_tool_metadata(ToolId::Ffmpeg).await?;
+        let ff_up_to_date = is_file_async(&self.ffmpeg_path()).await
+            && is_file_async(&self.ffprobe_path()).await
+            && ff_meta
+                .as_ref()
+                .and_then(|m| m.sha256.as_deref())
+                .is_some_and(|s| s == ff_expected);
+        if ff_up_to_date {
+            if let Some(mut meta) = ff_meta {
+                let now = Utc::now();
+                meta.last_checked_at = Some(now);
+                meta.updated_at = now;
+                db.upsert_tool_metadata(meta).await?;
+            }
+        } else {
+            self.install_ffmpeg_pair_with_progress(Some(db), &|_, _| {})
+                .await?;
+            updated += 1;
+        }
+
+        Ok(updated)
+    }
+
     /// `yt-dlp` ikilisini günde en fazla 1 kez (`force == false`) kontrol edip günceller.
     /// `yt-dlp -U` / `--update` kesinlikle kullanılmaz.
     pub async fn update_yt_dlp_if_due(
+        &self,
+        db: &Database,
+        now: DateTime<Utc>,
+        force: bool,
+    ) -> Result<YtDlpUpdateOutcome, ToolError> {
+        let _op_guard = self.op_lock.lock().await;
+        self.update_yt_dlp_if_due_unlocked(db, now, force).await
+    }
+
+    async fn update_yt_dlp_if_due_unlocked(
         &self,
         db: &Database,
         now: DateTime<Utc>,
@@ -307,7 +504,8 @@ impl ToolManager {
             return Ok(YtDlpUpdateOutcome::SkippedRecentlyChecked);
         }
 
-        self.install_or_update_yt_dlp(Some(db), now).await
+        self.install_or_update_yt_dlp_with_progress(Some(db), now, &|_, _| {})
+            .await
     }
 
     /// `yt-dlp` indirir, `SHA2-256SUMS` ile doğrular, `--version` duman testinden geçirir
@@ -316,6 +514,17 @@ impl ToolManager {
         &self,
         db: Option<&Database>,
         now: DateTime<Utc>,
+    ) -> Result<YtDlpUpdateOutcome, ToolError> {
+        let _op_guard = self.op_lock.lock().await;
+        self.install_or_update_yt_dlp_with_progress(db, now, &|_, _| {})
+            .await
+    }
+
+    async fn install_or_update_yt_dlp_with_progress(
+        &self,
+        db: Option<&Database>,
+        now: DateTime<Utc>,
+        report: &(dyn Fn(ToolStepStage, f64) + Send + Sync),
     ) -> Result<YtDlpUpdateOutcome, ToolError> {
         tokio::fs::create_dir_all(&self.paths.bin_dir).await?;
 
@@ -360,13 +569,19 @@ impl ToolManager {
             self.endpoints.yt_dlp_base_url.trim_end_matches('/')
         );
         let staged_tmp = temp_path_for(&target);
-        self.download_and_verify_tmp(&download_url, &staged_tmp, &expected_sha)
-            .await?;
+        self.download_and_verify_tmp_with_progress(
+            &download_url,
+            &staged_tmp,
+            &expected_sha,
+            report,
+        )
+        .await?;
 
         let staged_perm = staged_tmp.clone();
         tokio::task::spawn_blocking(move || set_executable_permissions(&staged_perm)).await??;
 
         // Canlıya almadan önce yeni ikili üzerinde `--version` duman testi çalıştır.
+        report(ToolStepStage::Verifying, 0.92);
         let version = match self.smoke_test_yt_dlp(&staged_tmp).await {
             Ok(ver) => ver,
             Err(err) => {
@@ -414,6 +629,15 @@ impl ToolManager {
 
     /// Tam `deno` ikilisini (`denort` değil) indirir, `.zip.sha256sum` ile doğrular ve çıkarır.
     pub async fn install_deno(&self, db: Option<&Database>) -> Result<InstalledTool, ToolError> {
+        let _op_guard = self.op_lock.lock().await;
+        self.install_deno_with_progress(db, &|_, _| {}).await
+    }
+
+    async fn install_deno_with_progress(
+        &self,
+        db: Option<&Database>,
+        report: &(dyn Fn(ToolStepStage, f64) + Send + Sync),
+    ) -> Result<InstalledTool, ToolError> {
         tokio::fs::create_dir_all(&self.paths.bin_dir).await?;
 
         let archive_name = self.platform.deno_archive_name();
@@ -425,9 +649,15 @@ impl ToolManager {
         let expected_sha = parse_deno_checksum(&checksum_text, Some(archive_name))?;
 
         let archive_tmp = self.paths.bin_dir.join(format!("{archive_name}.tmp"));
-        self.download_and_verify_tmp(&archive_url, &archive_tmp, &expected_sha)
-            .await?;
+        self.download_and_verify_tmp_with_progress(
+            &archive_url,
+            &archive_tmp,
+            &expected_sha,
+            report,
+        )
+        .await?;
 
+        report(ToolStepStage::Verifying, 0.92);
         let bin_name = self.platform.deno_binary_name();
         let dest_dir = self.paths.bin_dir.clone();
         let archive_for_extract = archive_tmp.clone();
@@ -473,6 +703,15 @@ impl ToolManager {
     /// `N_m3u8DL-RE` son sürümünü GitHub Releases API'den sorgular, platform varlığını seçer,
     /// asset `digest` (`sha256:...`) ile doğrular ve çıkarır.
     pub async fn install_nm3u8dl(&self, db: Option<&Database>) -> Result<InstalledTool, ToolError> {
+        let _op_guard = self.op_lock.lock().await;
+        self.install_nm3u8dl_with_progress(db, &|_, _| {}).await
+    }
+
+    async fn install_nm3u8dl_with_progress(
+        &self,
+        db: Option<&Database>,
+        report: &(dyn Fn(ToolStepStage, f64) + Send + Sync),
+    ) -> Result<InstalledTool, ToolError> {
         tokio::fs::create_dir_all(&self.paths.bin_dir).await?;
 
         let release: GitHubRelease = self
@@ -481,9 +720,15 @@ impl ToolManager {
         let selected = select_nm3u8dl_asset(&release, self.platform)?;
 
         let archive_tmp = self.paths.bin_dir.join(format!("{}.tmp", selected.name));
-        self.download_and_verify_tmp(&selected.download_url, &archive_tmp, &selected.sha256)
-            .await?;
+        self.download_and_verify_tmp_with_progress(
+            &selected.download_url,
+            &archive_tmp,
+            &selected.sha256,
+            report,
+        )
+        .await?;
 
+        report(ToolStepStage::Verifying, 0.92);
         let bin_name = self.platform.nm3u8dl_binary_name();
         let kind = self.platform.nm3u8dl_archive_kind();
         let dest_dir = self.paths.bin_dir.clone();
@@ -528,6 +773,15 @@ impl ToolManager {
         &self,
         db: Option<&Database>,
     ) -> Result<InstalledFfmpegPair, ToolError> {
+        let _op_guard = self.op_lock.lock().await;
+        self.install_ffmpeg_pair_with_progress(db, &|_, _| {}).await
+    }
+
+    async fn install_ffmpeg_pair_with_progress(
+        &self,
+        db: Option<&Database>,
+        report: &(dyn Fn(ToolStepStage, f64) + Send + Sync),
+    ) -> Result<InstalledFfmpegPair, ToolError> {
         tokio::fs::create_dir_all(&self.paths.bin_dir).await?;
 
         let archive_name = self.platform.ffmpeg_archive_name();
@@ -539,9 +793,15 @@ impl ToolManager {
         let expected_sha = parse_sha256sums_for_file(&sums_text, archive_name)?;
 
         let archive_tmp = self.paths.bin_dir.join(format!("{archive_name}.tmp"));
-        self.download_and_verify_tmp(&archive_url, &archive_tmp, &expected_sha)
-            .await?;
+        self.download_and_verify_tmp_with_progress(
+            &archive_url,
+            &archive_tmp,
+            &expected_sha,
+            report,
+        )
+        .await?;
 
+        report(ToolStepStage::Verifying, 0.92);
         let [ffmpeg_name, ffprobe_name] = self.platform.ffmpeg_binary_names();
         let kind = self.platform.ffmpeg_archive_kind();
         let dest_dir = self.paths.bin_dir.clone();
@@ -645,11 +905,12 @@ impl ToolManager {
 
     /// URL'den içeriği `.tmp` dosyasına indirip SHA-256 doğrulamasından geçirir.
     /// Herhangi bir indirme veya hash hatasında `.tmp` dosyası derhal silinir.
-    async fn download_and_verify_tmp(
+    async fn download_and_verify_tmp_with_progress(
         &self,
         url: &str,
         tmp_path: &Path,
         expected_sha256: &str,
+        report: &(dyn Fn(ToolStepStage, f64) + Send + Sync),
     ) -> Result<(), ToolError> {
         let resp = self.client.get(url).send().await?;
         let status = resp.status();
@@ -660,12 +921,26 @@ impl ToolManager {
             });
         }
 
+        let total_len = resp.content_length();
+        let mut downloaded: u64 = 0;
+        let mut last_reported_frac: f64 = -1.0;
+
         let mut file = tokio::fs::File::create(tmp_path).await?;
         let mut stream = resp.bytes_stream();
         let write_result: Result<(), ToolError> = async {
             while let Some(chunk_res) = stream.next().await {
                 let chunk = chunk_res?;
                 file.write_all(&chunk).await?;
+                downloaded = downloaded.saturating_add(chunk.len() as u64);
+                if let Some(total) = total_len
+                    && total > 0
+                {
+                    let frac = (downloaded as f64 / total as f64).clamp(0.0, 1.0) * 0.85;
+                    if frac - last_reported_frac >= 0.02 || downloaded >= total {
+                        report(ToolStepStage::Downloading, frac);
+                        last_reported_frac = frac;
+                    }
+                }
             }
             file.flush().await?;
             file.sync_all().await?;
@@ -680,6 +955,7 @@ impl ToolManager {
             return Err(err);
         }
 
+        report(ToolStepStage::Verifying, 0.88);
         let path_for_hash = tmp_path.to_path_buf();
         let expected_owned = expected_sha256.to_owned();
         let verify_res = tokio::task::spawn_blocking(move || {
@@ -882,11 +1158,37 @@ mod tests {
             .mount(&server)
             .await;
 
-        // Tüm 4 aracı kur.
+        // Tüm 4 aracı ilerleme geri bildirimiyle kur.
+        assert_eq!(manager.missing_tools().await.len(), 4);
+        assert!(!manager.all_tools_present().await);
+
+        let progress_samples = std::sync::Arc::new(std::sync::Mutex::new(Vec::<f64>::new()));
+        let samples_clone = std::sync::Arc::clone(&progress_samples);
         manager
-            .ensure_all_tools(Some(&db))
+            .ensure_all_tools_with_progress(Some(&db), move |p| {
+                samples_clone
+                    .lock()
+                    .expect("samples lock")
+                    .push(p.overall_percent);
+            })
             .await
             .expect("tüm 4 araç kurulmalı");
+
+        assert!(manager.all_tools_present().await);
+        let samples = progress_samples.lock().expect("samples").clone();
+        assert!(!samples.is_empty());
+        assert!(
+            samples.windows(2).all(|w| w[1] + f64::EPSILON >= w[0]),
+            "bootstrap ilerlemesi monoton olmalı: {samples:?}"
+        );
+        assert!((samples.last().copied().unwrap_or(0.0) - 100.0).abs() < 0.01);
+
+        // Tüm araçlar güncelken check_and_update_all 0 döndürmeli.
+        let updated_count = manager
+            .check_and_update_all(&db)
+            .await
+            .expect("update check");
+        assert_eq!(updated_count, 0);
 
         assert!(manager.yt_dlp_path().is_file());
         assert_eq!(
@@ -926,6 +1228,17 @@ mod tests {
                 sha256: yt_dlp_v1_sha
             }
         );
+
+        // Eşzamanlı check_and_update_all + force yt-dlp güncellemesi .tmp yarışı veya deadlock üretmemeli.
+        let (c1, c2) = tokio::join!(
+            manager.check_and_update_all(&db),
+            manager.update_yt_dlp_if_due(&db, next_day, true),
+        );
+        assert_eq!(c1.expect("concurrent check_and_update_all"), 0);
+        assert!(matches!(
+            c2.expect("concurrent yt-dlp update"),
+            YtDlpUpdateOutcome::AlreadyUpToDate { .. }
+        ));
     }
 
     #[tokio::test]

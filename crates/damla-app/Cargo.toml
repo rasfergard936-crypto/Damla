@@ -18,10 +18,12 @@ tauri-build = { version = "2.8.1", features = [] }
 
 [dependencies]
 damla-shared = { path = "../damla-shared" }
-tauri = { version = "2.13.1", features = [] }
+tauri = { version = "2.13.1", features = ["tray-icon"] }
+tauri-plugin-single-instance = "2.5.5"
 tauri-plugin-opener = "2.7.3"
 tauri-plugin-clipboard-manager = "2.5.0"
 tauri-plugin-dialog = "2.9.0"
+tauri-plugin-notification = "2.8.1"
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true

@@ -1383,3 +1383,179 @@ exit 0
         }
     }
 }
+
+#[tokio::test]
+async fn shutdown_pauses_active_downloads_without_fallback_or_failure() {
+    let bin_tmp = tempfile::tempdir().expect("bin tmp");
+    let r1_started = bin_tmp.path().join("r1.started");
+    let r2_started = bin_tmp.path().join("r2.started");
+    let ytdlp_log = bin_tmp.path().join("ytdlp_calls.log");
+
+    // Sahte N_m3u8DL-RE: kısmi çıktı üretir ve SIGTERM gelene kadar uyur.
+    let nm3u8 = write_exec_script(
+        bin_tmp.path(),
+        "N_m3u8DL-RE",
+        &format!(
+            r#"#!/bin/sh
+SAVE_DIR=""
+PREV=""
+for arg in "$@"; do
+  if [ "$PREV" = "--save-dir" ]; then SAVE_DIR="$arg"; fi
+  PREV="$arg"
+done
+mkdir -p "$SAVE_DIR"
+printf 'PARTIAL_R1' > "$SAVE_DIR/partial.ts"
+echo "Vid 1920x1080 | 5000 Kbps | 40.00% 4.00MB/10.00MB 1.00MBps 00:06"
+touch "{r1_started}"
+sleep 30
+exit 0
+"#,
+            r1_started = r1_started.display()
+        ),
+    );
+
+    // Sahte yt-dlp: çağrıldığı URL'yi kaydeder, kısmi dosya üretir ve kapanışa kadar uyur.
+    let yt_dlp = write_exec_script(
+        bin_tmp.path(),
+        "yt-dlp",
+        &format!(
+            r#"#!/bin/sh
+printf '%s\n' "$*" >> "{ytdlp_log}"
+OUT_TMPL=""
+PREV=""
+for arg in "$@"; do
+  if [ "$PREV" = "-o" ]; then OUT_TMPL="$arg"; fi
+  PREV="$arg"
+done
+OUT_DIR=$(dirname "$OUT_TMPL")
+mkdir -p "$OUT_DIR"
+printf 'PARTIAL_R2' > "$OUT_DIR/media.mp4.part"
+echo "PROG|downloading|4000|10000|NA|1000|6"
+touch "{r2_started}"
+sleep 30
+exit 0
+"#,
+            ytdlp_log = ytdlp_log.display(),
+            r2_started = r2_started.display()
+        ),
+    );
+    let ffprobe = default_valid_ffprobe_script(bin_tmp.path());
+    let ffmpeg = default_noop_ffmpeg_script(bin_tmp.path(), &bin_tmp.path().join("ff.log"));
+    let deno = write_exec_script(bin_tmp.path(), "deno", "#!/bin/sh\nexit 0\n");
+
+    let tool_paths = ToolPaths {
+        bin_dir: bin_tmp.path().to_path_buf(),
+        yt_dlp,
+        deno,
+        nm3u8dl: nm3u8,
+        ffmpeg,
+        ffprobe,
+    };
+
+    let tmp = tempfile::tempdir().expect("env tempdir");
+    let paths = AppPaths::from_root(tmp.path().join("data"), tmp.path().join("downloads"));
+    paths.ensure_dirs().expect("dirs");
+    let db = Database::open(paths.db_path.clone()).await.expect("db");
+    let processes = ProcessRegistry::new();
+    let logger = AppLogger::new(paths.log_path.clone());
+    let orch = DownloadOrchestrator::with_dependencies(
+        db.clone(),
+        paths,
+        processes.clone(),
+        tool_paths,
+        Arc::new(FixedDiskChecker(5 * 1024 * 1024 * 1024)),
+        logger,
+        MAX_CONCURRENT_DOWNLOADS,
+        MIN_FREE_DISK_BYTES,
+    );
+
+    // 1) Aktif Rota 1 (.m3u8 geçerli https URL — normalde hata olursa yt-dlp fallback yapabilir),
+    // 2) Aktif Rota 2 (genel web URL),
+    // 3) Kuyrukta bekleyen 3. iş (kapanış sırasında kesinlikle başlatılmamalı).
+    let job_r1 = orch
+        .enqueue(EnqueueRequest::simple(
+            "https://cdn.example.com/live/shutdown-test.m3u8",
+            MediaFormat::VideoMp4,
+            VideoQuality::Best,
+        ))
+        .await
+        .expect("enqueue r1");
+    let job_r2 = orch
+        .enqueue(EnqueueRequest::simple(
+            "https://example.com/watch/shutdown-test",
+            MediaFormat::VideoMp4,
+            VideoQuality::Best,
+        ))
+        .await
+        .expect("enqueue r2");
+    let job_q3 = orch
+        .enqueue(EnqueueRequest::simple(
+            "https://example.com/watch/never-start-during-shutdown",
+            MediaFormat::VideoMp4,
+            VideoQuality::Best,
+        ))
+        .await
+        .expect("enqueue q3");
+
+    // Her iki aktif sürecin başladığını bekle.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while (!r1_started.is_file() || !r2_started.is_file()) && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(r1_started.is_file(), "Rota 1 süreci başlamış olmalı");
+    assert!(r2_started.is_file(), "Rota 2 süreci başlamış olmalı");
+
+    // Uygulama kapanış akışını simüle et: önce begin_shutdown(), ardından tüm süreç gruplarını sonlandır.
+    orch.begin_shutdown();
+    processes.terminate_all_async().await;
+    orch.shutdown_and_pause_all(Duration::from_secs(3)).await;
+
+    let final_r1 = orch.get_job(&job_r1.id).await.expect("r1").expect("exists");
+    let final_r2 = orch.get_job(&job_r2.id).await.expect("r2").expect("exists");
+    let final_q3 = orch.get_job(&job_q3.id).await.expect("q3").expect("exists");
+
+    assert_eq!(
+        final_r1.status,
+        DownloadStatus::Paused,
+        "Kapanışta aktif Rota 1 işi Failed değil Paused olmalı"
+    );
+    assert_eq!(
+        final_r2.status,
+        DownloadStatus::Paused,
+        "Kapanışta aktif Rota 2 işi Failed değil Paused olmalı"
+    );
+    assert_eq!(
+        final_q3.status,
+        DownloadStatus::Queued,
+        "Kapanışta kuyruktaki 3. iş başlatılmamalı"
+    );
+    assert!(
+        Path::new(&final_r1.work_dir)
+            .join("out")
+            .join("partial.ts")
+            .is_file(),
+        "Kapanışta Rota 1 work_dir ve kısmi dosyası korunmalı"
+    );
+    assert!(
+        Path::new(&final_r2.work_dir)
+            .join("out")
+            .join("media.mp4.part")
+            .is_file(),
+        "Kapanışta Rota 2 work_dir ve kısmi dosyası korunmalı"
+    );
+    assert_eq!(
+        processes.active_count(),
+        0,
+        "Kapanış sonrası hiç aktif alt süreç kalmamalı"
+    );
+
+    let ytdlp_calls = fs::read_to_string(&ytdlp_log).unwrap_or_default();
+    assert!(
+        !ytdlp_calls.contains("shutdown-test.m3u8"),
+        "Kapanış sırasında Rota 1 kesinlikle yt-dlp fallback'i tetiklememeli: {ytdlp_calls}"
+    );
+    assert!(
+        !ytdlp_calls.contains("never-start-during-shutdown"),
+        "Kapanış sırasında kuyruktaki 3. iş başlatılmamalı: {ytdlp_calls}"
+    );
+}

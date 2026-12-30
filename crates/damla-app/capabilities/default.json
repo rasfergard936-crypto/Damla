@@ -1,12 +1,17 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "default",
-  "description": "Damla ana pencere yetkileri",
+  "description": "Damla ana pencere en az yetkili izinleri",
   "windows": ["main"],
   "permissions": [
     "core:default",
-    "opener:default",
     "clipboard-manager:allow-read-text",
-    "dialog:allow-open"
+    "dialog:allow-open",
+    {
+      "identifier": "opener:allow-open-url",
+      "allow": [
+        { "url": "https://*" }
+      ]
+    }
   ]
 }
