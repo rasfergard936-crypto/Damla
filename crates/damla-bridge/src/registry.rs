@@ -170,17 +170,19 @@ pub fn is_ephemeral_mount_path(path: &Path) -> bool {
 }
 
 fn is_ephemeral_runtime_path(path: &Path) -> bool {
-    if is_ephemeral_mount_path(path) {
-        return true;
-    }
     #[cfg(unix)]
-    if let Some(appdir) = std::env::var_os("APPDIR").filter(|v| !v.is_empty()) {
-        let appdir_path = PathBuf::from(appdir);
-        if path.starts_with(&appdir_path) {
-            return true;
-        }
+    {
+        let inside_appdir = std::env::var_os("APPDIR")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .is_some_and(|appdir_path| path.starts_with(&appdir_path));
+        is_ephemeral_mount_path(path) || inside_appdir
     }
-    false
+
+    #[cfg(not(unix))]
+    {
+        is_ephemeral_mount_path(path)
+    }
 }
 
 /// Çalıştırılabilir bir ikiliyi hedef dizine `.tmp` → `sync_all` → Unix `0o755` → atomik rename

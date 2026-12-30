@@ -568,8 +568,7 @@ impl ManagedChild {
             let _ = self.child.start_kill();
             let reap_deadline = Instant::now() + Duration::from_secs(1);
             while Instant::now() < reap_deadline {
-                let child_reaped = !matches!(self.child.try_wait(), Ok(None));
-                if child_reaped && !process_group_alive(pgid) {
+                if !matches!(self.child.try_wait(), Ok(None)) {
                     break;
                 }
                 std::thread::sleep(POLL_INTERVAL);
