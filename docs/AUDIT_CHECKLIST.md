@@ -10,7 +10,7 @@ Her faz sonunda ilgili maddeler, Faz A4 ve Faz B2 sonunda ise ilgili aşamanın 
 - [x] Kararlı Tauri v2 (`2.13.x`) kullanılıyor; `v3-alpha` veya kararsız sürüm yok.
 - [x] Frontend yığını: React 19 + TypeScript + Vite + Tailwind CSS v4 + `lucide-react`.
 - [x] `docs/VERIFIED_FLAGS.md` mevcut ve kodda kullanılan her `yt-dlp` ile `N_m3u8DL-RE` CLI bayrağı gerçek `--help` çıktılarıyla doğrulandı (tahmin yok).
-- [ ] Kurulum paketlerine (`.AppImage`, `.deb`, Windows installer) 4 harici araç (`yt-dlp`, `deno`, `N_m3u8DL-RE`, `ffmpeg`/`ffprobe`) gömülmedi. *(Faz B2 paketleme doğrulaması)*
+- [x] Kurulum paketlerine (`.AppImage`, `.deb`, Windows installer) 4 harici araç (`yt-dlp`, `deno`, `N_m3u8DL-RE`, `ffmpeg`/`ffprobe`) gömülmedi. *(Faz B2 paketleme doğrulaması: `scripts/build-linux-release.sh` + `installer/damla.iss`)*
 
 ---
 
@@ -77,8 +77,8 @@ Her faz sonunda ilgili maddeler, Faz A4 ve Faz B2 sonunda ise ilgili aşamanın 
 - [x] `crates/damla-bridge`: Portsuz, 4-byte LE framing, `1 MiB` yanıt sınırı, bozuk JSON'da çökmeden `BridgeResponse::Error`.
 - [x] `--register`, `--register-extension`, bilinmeyen bayrakta yardım ve sıfır dışı çıkış; `is_registered()` exe varlığı + Windows `\\?\` temizliği.
 - [x] Linux 4 tarayıcı yolu (`google-chrome`, `chromium`, `microsoft-edge`, `BraveSoftware/Brave-Browser`) + Windows `HKCU` + `Damla --bridge-wakeup`.
-- [ ] `extension/`: CWS 2026 uyumlu MV3, YouTube alan adları kesin hariç, `chrome.storage.session`, tek ana video + tek `İndir`, çift tık kilidi, sıfır jargon ve Anti-AI-Slop.
-- [ ] Linux `.AppImage`/`.deb`, Windows `installer/damla.iss`, `.github/workflows/ci.yml` ve `.github/workflows/release.yml` doğrulandı.
+- [x] `extension/`: GitHub paketsiz kurulum MV3 eklentisi (`damla-extension.zip` kökünde `manifest.json`), MV3 CSP uyumlu, `page-hook.js` `"world": "MAIN"`, YouTube ve büyük sosyal platformlarda doğrudan sayfa linki, diğer sitelerde DRM'siz akış + erken DRM tespiti + `chrome.storage.session`, tek ana video + tek `Damla ile İndir`, çift tık kilidi, sıfır jargon ve Anti-AI-Slop; Ayarlar → Tarayıcı Eklentisi ve Linux AppImage kalıcı yol koruması doğrulandı.
+- [x] `tauri.conf.json` `com.damla.desktop` kimliği ve özel Damla ikonları, Linux `.AppImage`/`.deb` (`NO_STRIP=true`), Windows `installer/damla.iss`, `.github/workflows/ci.yml` ve `.github/workflows/release.yml` (`permissions: contents: write`) doğrulandı.
 
 ---
 

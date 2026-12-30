@@ -735,6 +735,7 @@ name = "damla-app"
 version = "0.1.0"
 dependencies = [
  "chrono",
+ "damla-bridge",
  "damla-shared",
  "dirs",
  "flate2",

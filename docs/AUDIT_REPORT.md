@@ -1,61 +1,74 @@
-# Damla — Faz B1 Denetim Raporu (`AUDIT_REPORT.md`)
+# Damla — Faz B2 ve Proje Geneli Final Denetim Raporu (`AUDIT_REPORT.md`)
 
 **Denetim Tarihi:** 30 Aralık 2026  
-**Kapsam:** Faz B1 — Portsuz Native Messaging Köprüsü (`crates/damla-bridge`), paylaşılan köprü protokolü ve SQLite v3 `bridge_inbox` şeması (`crates/damla-shared/src/bridge.rs`, `crates/damla-shared/src/db.rs`, `crates/damla-shared/src/models.rs`), masaüstü uygulaması `--bridge-wakeup` ve `bridge_inbox` tüketicisi (`crates/damla-app/src/bridge_inbox.rs`, `crates/damla-app/src/lib.rs`, `crates/damla-app/src/ipc.rs`, `crates/damla-app/tests/bridge_inbox_integration.rs`) ile Linux + Windows (`#[cfg(windows)]`) uyumluluğu  
-**Referans Belgeler:** `AGENTS.md`, `docs/SPEC.md` (§7.1), `docs/PHASES.md` (Faz B1), `docs/AUDIT_CHECKLIST.md` (§6)  
-**İlk Salt-Okunur Denetim Durumu:** **DÜZELTME GEREKLİ** *(1× P0 UTF-8 sınır paniği, 2× P1 Windows derleme/clippy kırılması ve doğrulama sertleştirmesi)*  
+**Kapsam:** Faz B2 (GitHub paketsiz kurulum MV3 eklentisi `extension/`, `scripts/package-extension.sh` + `scripts/test-extension.mjs`, `damla-app` Tarayıcı Eklentisi ayarları ve Linux AppImage kalıcı `damla-bridge` koruması, özel Damla ikonları, Linux `.AppImage`/`.deb` ve Windows Inno Setup `installer/damla.iss` paketlemesi, `.github/workflows/ci.yml` ve `.github/workflows/release.yml`) + tüm proje geneli (`crates/damla-shared`, `crates/damla-app`, `crates/damla-bridge`, `ui/`) son denetimi  
+**Referans Belgeler:** `AGENTS.md`, `docs/SPEC.md`, `docs/PHASES.md`, `docs/AUDIT_CHECKLIST.md`, `docs/VERIFIED_FLAGS.md`  
+**İlk Salt-Okunur Denetim Durumu:** **DÜZELTME GEREKLİ** *(1× P0 Windows release `tauri/custom-protocol` eksikliği, 3× P1 Inno Setup `AppId` sözdizimi, Linux CI `APPIMAGE_EXTRACT_AND_RUN=1` ve `cargo fmt` uyumsuzluğu)*  
 **Düzeltme Sonrası Nihai Sonuç:** **PASS**
 
 ---
 
-## 1. Faz B1 Özel Denetim Noktaları ve Kanıt Matrisi
+## 1. Faz B2 Özel Denetim Noktaları ve Kanıt Matrisi
 
-| Denetim Noktası | Sonuç | Kod ve Test Kanıtı |
-|---|---|---|
-| **Açık HTTP / TCP / UDP portu yok** | **PASS** | `crates/damla-bridge/Cargo.toml` ve `cargo tree -p damla-bridge` sıfır ağ/HTTP bağımlılığı (`axum`, `hyper`, `reqwest`, `warp`, `tiny_http` vb. yok). `damla-bridge`, `bridge.rs` ve `bridge_inbox.rs` içinde `TcpListener`, `UdpSocket`, `std::net`, `tokio::net` taraması **0 eşleşme**. İletişim yalnızca stdin/stdout 4-byte LE framing + paylaşılan SQLite WAL `bridge_inbox` + `Damla --bridge-wakeup` üzerinden. |
-| **`1 MiB` yanıt sınırı (`1_048_576` bayt)** | **PASS** | `MAX_HOST_RESPONSE_BYTES = 1_048_576`; `write_frame` sınırı yazım öncesi denetler ve aşarsa tek bayt yazmadan `FramingError::ResponseTooLarge` döner. `write_response_with_size_fallback` aşım durumunda garanti küçük `BridgeResponse::Error { code: "response_too_large" }` yazar. `framing_roundtrip_and_exact_1_mib_response_limit` tam `1_048_576` (geçer), `1_048_577` (reddedilir, 0 bayt yazılır) ve fallback davranışını test eder. |
-| **Bozuk JSON, kesik akış ve aşırı büyük yükte çökmeme** | **PASS** | `handle_raw_message` bozuk sözdizimi, geçersiz UTF-8, şema dışı JSON ve boş çerçevede paniklemeden `BridgeResponse::Error { code: "invalid_json" }` döner; `run_native_host_loop` oturumu öldürmeden sonraki çerçeveleri işler. `host_loop_returns_invalid_json_without_dying_and_continues_session`, `host_loop_emits_bridge_error_on_oversized_and_truncated_streams_without_panic` ve canlı ikili testi `binary_invalid_json_returns_error_frame_and_exit_code_zero` (exit code `0`) ile kanıtlandı. |
-| **`--register`, `--register-extension` ve bilinmeyen `--` bayrakları** | **PASS** | `cli.rs` `--register [<ID>]`, `--register=<ID>`, `--register-extension <ID>`, `--register-extension=<ID>`, `--unregister`, `--status`, `--help`/`-h`, `--version`/`-V` ile Chrome Native Messaging argümanlarını (`chrome-extension://...`, `--parent-window[=]<sayı>`) destekler. Bilinmeyen her `--` bayrağında veya hatalı/tek başına `--parent-window`'da stdin üzerinde asılı kalmadan anında `stderr`'e yardım basıp `ExitCode::from(2)` döner (`cli_parser_supports_flags_chrome_args_and_rejects_unknown_flags`, `binary_unknown_flag_exits_immediately_with_help_without_hanging_on_stdin`). |
-| **`is_registered()` exe dosya varlığı ve Windows `\\?\` temizliği** | **PASS** *(F-B1-01 & F-B1-03 düzeltildi)* | `normalize_manifest_binary_path`, `NativeHostManifest::new` ve `register_windows` Windows `canonicalize()` kaynaklı `\\?\` ve `\\?\UNC\` öneklerini temizleyerek manifest ve `HKCU` kayıt defterine standart yol yazar. `is_registered()` / `validate_manifest_file()` hem manifest şemasını, hem `allowed_origins` geçerliliğini, hem `\\?\` öneki olmadığını, hem mutlak yol olduğunu hem de işaret edilen `damla-bridge` ikilisinin diskte gerçekten dosya olarak var olduğunu (`is_file()`) doğrular. |
-| **Platform kayıt yolları ve `Damla --bridge-wakeup`** | **PASS** | Linux 4 tarayıcı (`google-chrome`, `chromium`, `microsoft-edge`, `BraveSoftware/Brave-Browser`), Windows `HKCU` 4 tarayıcı anahtarı + `%LOCALAPPDATA%\Damla\com.damla.bridge.json`, atomik `.tmp` + üstel geri çekilmeli rename. `wakeup.rs` her iki platformda `stdin/stdout/stderr = Stdio::null()`, Unix `process_group(0)`, Windows `CREATE_BREAKAWAY_FROM_JOB | CREATE_NEW_PROCESS_GROUP | DETACHED_PROCESS` (+ yedek bayrak) kullanır. `damla-app` hem soğuk açılışta hem `tauri-plugin-single-instance` üzerinden `bridge_inbox` kayıtlarını araçlar hazırsa hemen, değilse ilk kurulum bitince atomik `IMMEDIATE` transaction ile kuyruğa aktarır (`bridge_inbox_integration`: 3/3 PASS). |
-| **Bellek güvenliği, bloklamayan SQLite ve sıfır jargon** | **PASS** | `damla-bridge`, `damla-shared` ve `bridge_inbox.rs` dosyalarının tamamında `#![forbid(unsafe_code)]`; `PR_SET_PDEATHSIG` 0 eşleşme; üretim kodunda `unwrap()`/`expect()` 0 eşleşme; tüm `bridge_inbox` SQLite erişimleri `tokio::task::spawn_blocking` içinde; tüm köprü hata yanıtları yasaklı 15 teknik jargondan arınmış (testli). |
+| # | Denetim Noktası | Sonuç | Kod, İkili ve Test Kanıtı |
+|---|---|---|---|
+| **1** | **MV3 eklentisi (`extension/`):** sıfır inline script, `"world": "MAIN"`, gerçek PNG ikonlar, `chrome.storage.session`, YouTube/sosyal sitelerde tek tık sayfa URL gönderimi, diğer sitelerde akış yakalama + reklam eleme + çift tık kilidi, sıfır AI-slop ve sıfır jargon | **PASS** | `extension/manifest.json`: `manifest_version: 3`, `content_security_policy.extension_pages = "script-src 'self'; object-src 'none'"`, `page-hook.js` `"world": "MAIN"` + `"run_at": "document_start"` + `"all_frames": true`, `content-bridge.js` `"world": "ISOLATED"`. `extension/popup.html` sıfır inline `<script>` ve sıfır `on*` özniteliği; `popup.js` sıfır `innerHTML`. `extension/icons/icon-{16,32,48,128}.png` gerçek PNG başlığı (`\x89PNG`) ve tam `16×16`..`128×128` boyutlarda düz `#2563EB` + beyaz damla ikonu. `background.js` yalnızca `chrome.storage.session` kullanır; `DIRECT_PLATFORM_DOMAINS` (YouTube, Instagram, TikTok, X/Twitter, Vimeo, Twitch, Dailymotion) sekmelerinde akış yakalamayı kapatıp tek tıkla `pageUrl` gönderir; diğer sitelerde `webRequest` + `page-hook.js` (`URL.createObjectURL`/`fetch`/`XHR` + EME/manifest erken DRM tespiti) + reklam/segment/kısa-klip elemesi + hem `popup.js` (`sendingInFlight` + `sentKeys` + 3s) hem `background.js` (`inFlightSends` 3000ms) çift tık kilidi uygular. `popup.css`/`popup.html`/`popup.js`/`background.js` birebir açık/koyu palet, sistem fontu, `tabular-nums`, sıfır AI-slop ve sıfır jargon (`node --test scripts/test-extension.mjs`: **7/7 PASS**). |
+| **2** | **`damla-extension.zip` kök düzeni** | **PASS** | `bash scripts/package-extension.sh dist/damla-extension.zip` ve Python `zipfile` doğrulaması: 14 girdi, `manifest.json`, `background.js`, `page-hook.js`, `content-bridge.js`, `popup.html`, `popup.css`, `popup.js`, `lib/media-filter.js` ve `icons/icon-{16,32,48,128}.png` doğrudan zip kökünde (`extension/` üst klasörü yok). |
+| **3** | **`tauri.conf.json` kimliği, sidecar'sız `cargo test`, Linux AppImage kalıcı `damla-bridge` kopyalaması** | **PASS** | `crates/damla-app/tauri.conf.json` içinde `"identifier": "com.damla.desktop"` tanımlı ve `externalBin` yok; sidecar yalnızca `tauri.release.conf.json` içinde izole edilmiş. `crates/damla-app/bin` dizini yokken (`exists() == false`) `cargo test --workspace` (**111/111 PASS**) geçiyor. `crates/damla-bridge/src/registry.rs` (`is_ephemeral_mount_path`, `ensure_persistent_bridge_binary_in_dir`, `copy_executable_atomic`) + `crates/damla-app/src/bridge_setup.rs` (`persist_app_launcher_path`, `register_browser_extension`) Linux AppImage `.mount_`/`$APPDIR` tespitini yapıp `~/.local/share/damla/bin/damla-bridge` yoluna `0o755` ile atomik kopyalıyor; `crates/damla-bridge/tests/bridge_tests.rs::appimage_ephemeral_mount_bridge_is_staged_atomically_to_persistent_bin_dir` mount silindikten sonra dahi kaydın geçerli kaldığını ve bayat `.mount_` manifestlerinin reddedildiğini kanıtlıyor. |
+| **4** | **`installer/damla.iss`, `.github/workflows/ci.yml` ve `release.yml` tutarlılığı** | **PASS** *(F-B2-01, F-B2-02, F-B2-03 düzeltildi)* | `release.yml`: `permissions: contents: write`, `ubuntu-22.04` + `NO_STRIP: "true"` + `APPIMAGE_EXTRACT_AND_RUN: "1"`, `windows-latest` + `cargo build --release -p damla-app --features tauri/custom-protocol` + `ISCC.exe` → `dist/Damla-Setup.exe`. `installer/damla.iss`: geçerli `AppId={{8E9A3F64-7B41-4A1E-9C35-3F6D2A7D5C18}`, göreli yollar (`..\target\release\damla-app.exe`, `..\target\release\damla-bridge.exe`, `..\crates\damla-app\icons\icon.ico`, `..\dist`), `[UninstallRun]` `damla-bridge.exe --unregister`. `.deb`, `.AppImage` ve `damla.iss` içinde 4 harici araç (`yt-dlp`, `deno`, `N_m3u8DL-RE`, `ffmpeg`/`ffprobe`) kesinlikle gömülmemiş. |
 
 ---
 
-## 2. Tespit Edilen Hatalar ve Uygulanan Düzeltmeler
+## 2. Proje Geneli 9 Kırmızı Çizgi ve Çapraz Platform Özeti
 
-### F-B1-01 (**P0 — DÜZELTİLDİ**, Çalışma Zamanı Paniği): `strip_windows_verbatim_prefix` Türkçe / Çok-Baytlı UTF-8 Yollarda Panikliyordu
-- **Konum:** `crates/damla-bridge/src/registry.rs:154-162`
-- **Kanıt:** `if raw.len() >= 8 && raw[..8].eq_ignore_ascii_case(r"\\?\UNC\")` satırı `raw.len()` bayt uzunluğunu kontrol edip doğrudan `&raw[..8]` dilimlemesi yapıyordu. 8. baytın çok-baytlı UTF-8 karakter içine düştüğü geçerli Türkçe yollarda (ör. `/home/aş/damla-bridge` veya `C:\Ağız\damla-bridge.exe`) `byte index 8 is not a char boundary` paniğiyle `--register`, `--status` ve `is_registered()` anında çöküyordu.
-- **Düzeltme:** `raw.strip_prefix(r"\\?\")` sonrası `rest.as_bytes()[..4].eq_ignore_ascii_case(b"UNC\\")` bayt karşılaştırmasına geçildi; tüm UTF-8 girdiler için paniksizliği kanıtlandı ve Türkçe çok-baytlı yol regresyon testleri eklendi.
-
-### F-B1-02 (**P1 — DÜZELTİLDİ**, Windows CI / `clippy -D warnings` Kırılması): `bridge_tests.rs` İçinde 5 Unix-Özgü Import Koşulsuzdu
-- **Konum:** `crates/damla-bridge/tests/bridge_tests.rs:5, 12-13, 23`
-- **Kanıt:** `Path`, `ENV_APP_BINARY`, `RegistrationStatus`, `SystemAppWaker` ve `BRIDGE_WAKEUP_ARG` yalnızca `#[cfg(unix)]` ile işaretli `binary_cli_register_status_unregister_and_wakeup_launch_work_end_to_end` testinde kullanılıyordu; Windows üzerinde `cargo clippy --workspace --all-targets -- -D warnings` 5 adet `unused_imports` hatasıyla kırılacaktı.
-- **Düzeltme:** Bu 5 import ilgili `#[cfg(unix)]` test kapsamına alındı; üst düzeydeki tüm importların platformdan bağımsız testlerde kullanıldığı doğrulandı.
-
-### F-B1-03 (**P1 — DÜZELTİLDİ**, Doğrulama, CLI, URL ve Başlatma Sırası Sertleştirmesi)
-- **`crates/damla-bridge/src/registry.rs` (`validate_manifest_file`, `is_valid_origin`):** Göreli manifest `path` değerleri (`!is_absolute()`) ve bozuk `allowed_origins` girdileri (`chrome-extension://../evil/`) artık reddediliyor. Testlerde `\\?\` önekli manifestin **diskte gerçekten var olan bir ikiliye** işaret etse bile reddedildiği kanıtlandı.
-- **`crates/damla-bridge/src/cli.rs` (`is_chrome_native_messaging_invocation`, `normalize_extension_id`):** `--parent-window=<değer>` artık yalnızca ASCII rakamları kabul ediyor ve `chrome-extension://` origin olmadan tek başına host moduna geçip stdin'de asılı kalmıyor; büyük harfli `CHROME-EXTENSION://...` önekleri normalize ediliyor.
-- **`crates/damla-shared/src/bridge.rs` (`is_http_or_https_url`, `is_blob_url`):** URL gövdesindeki boşluk ve kontrol karakterleri (`\r`, `\n`, `\0`) reddedildi; platform veri dizini çözümleyicisi (`resolve_data_dir_for_unix` / `resolve_data_dir_for_windows`) birim testiyle kilitlendi.
-- **`crates/damla-app/src/lib.rs` (`setup`):** `app.manage(Arc<AppState>)` çağrısı başlangıç `bridge_inbox` tüketimi tetiklenmeden önceye alınarak açılış anında gelen eşzamanlı `single-instance` `--bridge-wakeup` çağrılarında `try_state()` yarış penceresi kapatıldı.
-- **`crates/damla-bridge/tests/bridge_tests.rs`:** `run_native_host_loop` için aşırı büyük gelen çerçeve (`message_too_large`) ve kesik akış (`invalid_json`) hata yanıtı testleri eklendi.
+- **Mimari Sınır:** Yalnızca 3 Rust crate (`damla-shared`, `damla-app`, `damla-bridge`) + `ui/`; özel indirme motoru yok; kararlı Tauri v2 (`2.13.1`) + React 19 + TypeScript + Vite + Tailwind CSS v4 + `lucide-react`.
+- **Bellek Güvenliği & Süreç İzolasyonu:** Tüm crate ve modüllerde `#![forbid(unsafe_code)]` (yalnızca `crates/damla-app/src/platform_process.rs` istisna); `PR_SET_PDEATHSIG` tüm kod tabanında **0 eşleşme**; Linux `process_group(0)` + `killpg(SIGTERM → 2s → SIGKILL)`; Windows `Job Object` (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`) + `CREATE_NO_WINDOW`; her alt süreçte `stdin(Stdio::null())`.
+- **Bloklamayan SQLite & Köprü:** Tüm SQLite okuma/yazmaları `tokio::task::spawn_blocking` içinde; `damla-bridge` sıfır ağ portu, 4-byte LE framing, `1 MiB` yanıt sınırı; `winreg 0.56.0` (`HKCU`) ve `windows-sys 0.101.0` (`HANDLE`, `CreateJobObjectW`, `AssignProcessToJobObject`, `CREATE_NO_WINDOW`) ile `tokio 1.55.1` (`Child::raw_handle`) API'leri Windows hedefi için kaynak koddan doğrulandı.
+- **Sıfır Jargon & Anti-AI-Slop & Güvenlik:** `ui/src/` ve `extension/popup.*` taramalarında yasaklı 15 teknik jargon terimi ve yasaklı CSS/Tailwind desenleri **0 eşleşme**; üretim Rust kodunda `--cookies-from-browser` ve `yt-dlp -U`/`--update` **0 eşleşme**; `crates/damla-app/capabilities/default.json` en az yetkili.
 
 ---
 
-## 3. Düzeltme Sonrası Zorunlu Doğrulama Kapısı Çıktıları (`PASS`)
+## 3. Tespit Edilen Gerçek `P0`/`P1` Hatalar ve Uygulanan Kök Neden Düzeltmeleri
 
-- `cargo fmt --all -- --check` → **0 fark**
-- `cargo test --workspace` → **107 passed, 0 failed** *(11 ignored: canlı ağ E2E testleri)*
-  - `damla-app` birim testleri (`src/lib.rs`): **57 passed, 0 failed, 1 ignored**
+### F-B2-01 (**P0 — DÜZELTİLDİ**, Windows Sürümü Kırık Arayüz): `release.yml` Windows Derlemesi `tauri/custom-protocol` Özelliğini Etkinleştirmiyordu
+- **Konum:** `.github/workflows/release.yml:99-100`
+- **Kanıt:** `tauri 2.13.1` `default` özellik kümesinde `custom-protocol` bulunmaz; `tauri-macros 2.8.1` (`src/context.rs:155`) `dev: cfg!(not(feature = "custom-protocol"))` olarak derlenir. `tauri.conf.json` içinde `devUrl: "http://localhost:1420"` tanımlı olduğu için `cargo build --release -p damla-app -p damla-bridge` komutu `tauri/custom-protocol` olmadan derlendiğinde `tauri-codegen` boş `EmbeddedAssets::default()` gömer ve `Manager::get_app_url()` üretim ikilisinde dahi `http://localhost:1420` adresine bağlanmaya çalışarak Windows `Damla-Setup.exe` kurulumunda boş/hata ekranı üretir.
+- **Düzeltme:** `.github/workflows/release.yml` içindeki Windows derleme adımı `cargo build --release -p damla-app --features tauri/custom-protocol` ve `cargo build --release -p damla-bridge` şeklinde ayrıldı; `cargo check -p damla-app --features tauri/custom-protocol` ile doğrulandı.
+
+### F-B2-02 (**P1 — DÜZELTİLDİ**, Inno Setup Kayıt Defteri GUID Hatası): `installer/damla.iss` `AppId` Çift Kapanış Süslü Parantezi (`}}`) İçeriyordu
+- **Konum:** `installer/damla.iss:26`
+- **Kanıt:** Inno Setup sabit kaçış kuralında yalnızca açılış `{` karakteri `{{` ile kaçırılır; kapanış `}` kaçırılmaz. `AppId={{8E9A3F64-7B41-4A1E-9C35-3F6D2A7D5C18}}` yazımı Windows Kayıt Defteri Uninstall anahtarına fazladan kapanış parantezli bozuk `{8E9A3F64-7B41-4A1E-9C35-3F6D2A7D5C18}}_is1` kimliği yazıyordu.
+- **Düzeltme:** `AppId={{8E9A3F64-7B41-4A1E-9C35-3F6D2A7D5C18}` olarak düzeltildi.
+
+### F-B2-03 (**P1 — DÜZELTİLDİ**, Linux CI AppImage Paketleme Kırılma Riski): `tauri build` Aşamasında `APPIMAGE_EXTRACT_AND_RUN=1` Eksikti
+- **Konum:** `.github/workflows/release.yml:14-15` ve `scripts/build-linux-release.sh:32`
+- **Kanıt:** `tauri build --bundles appimage,deb` sırasında `linuxdeploy` kendi AppImage ikilisini çalıştırır; FUSE desteği kısıtlı GitHub Actions `ubuntu-22.04` çalıştırıcılarında `APPIMAGE_EXTRACT_AND_RUN=1` olmadan `linuxdeploy` başarısız olur (`scripts/build-linux-release.sh:69` çıkarma adımında zaten kullanıyordu ancak `tauri build` adımında eksikti).
+- **Düzeltme:** Hem `.github/workflows/release.yml` (`build-linux.env`) hem `scripts/build-linux-release.sh:32` içine `APPIMAGE_EXTRACT_AND_RUN=1` eklendi.
+
+### F-B2-04 (**P1 — DÜZELTİLDİ**, Biçimlendirme Kapısı): `crates/damla-app/src/ipc.rs` `rustfmt` Kontrolünden Geçmiyordu
+- **Konum:** `crates/damla-app/src/ipc.rs:440-454`
+- **Kanıt:** `cargo fmt --all -- --check` komutu `register_browser_extension` fonksiyonundaki 2 satır kırılımı nedeniyle çıkış kodu `1` ile başarısız oldu.
+- **Düzeltme:** `cargo fmt --all` çalıştırılarak `crates/damla-app/src/ipc.rs` biçimlendirildi.
+
+---
+
+## 4. Düzeltme Sonrası Zorunlu Doğrulama Kapısı Çıktıları (`PASS`)
+
+- `cargo fmt --all -- --check` → **PASS** *(0 fark)*
+- `cargo test --workspace` → **PASS** *(111 passed, 0 failed, 11 ignored — canlı ağ E2E; sidecar `crates/damla-app/bin` yokken)*
+  - `damla-app` birim testleri (`src/lib.rs`): **60 passed, 0 failed, 1 ignored**
   - `damla-app` entegrasyon (`bridge_inbox_integration`): **3 passed, 0 failed**
   - `damla-app` entegrasyon (`orchestrator_integration`): **12 passed, 0 failed**
   - `damla-app` canlı E2E (`e2e_live`): **0 failed, 10 ignored**
-  - `damla-bridge` entegrasyon (`bridge_tests`): **11 passed, 0 failed**
+  - `damla-bridge` entegrasyon (`bridge_tests`): **12 passed, 0 failed** *(AppImage kalıcı kopyalama testi dahil)*
   - `damla-shared` birim testleri (`src/lib.rs`): **24 passed, 0 failed**
-- `cargo clippy --workspace --all-targets -- -D warnings` → **0 hata, 0 uyarı**
-- `cd ui && npx tsc --noEmit && npm run build` → **0 hata, 0 uyarı**
+- `cargo clippy --workspace --all-targets -- -D warnings` → **PASS** *(0 hata, 0 uyarı)*
+- `cargo check -p damla-app --features tauri/custom-protocol` → **PASS** *(0 hata, 0 uyarı)*
+- `cd ui && npx tsc --noEmit && npm run build` → **PASS** *(0 hata, 0 uyarı)*
+- `node --test scripts/test-extension.mjs` → **PASS** *(7 passed, 0 failed)*
+- `bash scripts/package-extension.sh dist/damla-extension.zip` → **PASS** *(14 dosya, `manifest.json` doğrudan kökte)*
+- `bash -n scripts/build-linux-release.sh && bash -n scripts/package-extension.sh` ve YAML doğrulaması (`.github/workflows/ci.yml`, `.github/workflows/release.yml`) → **PASS**
 
 ---
 
-**Nihai Karar:** **PASS** — Faz B1 (`crates/damla-bridge` + `bridge_inbox` + `--bridge-wakeup`) commit ve Faz B2'ye geçiş için onaylandı.
+**Nihai Karar:** **PASS** — Faz B2 ve tüm proje `feat(B2)` commit'i için onaylandı (etiket atmadan önce GitHub CI `windows-latest` koşusu beklenmelidir).

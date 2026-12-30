@@ -1,0 +1,39 @@
+<!doctype html>
+<html lang="tr">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Damla</title>
+    <link rel="stylesheet" href="popup.css" />
+  </head>
+  <body>
+    <div class="popup-shell">
+      <header class="top-bar">
+        <span class="brand-name">Damla</span>
+        <span id="connection-status" class="conn-status" aria-live="polite">
+          <span id="connection-dot" class="conn-dot" aria-hidden="true"></span>
+          <span id="connection-text">Kontrol ediliyor</span>
+        </span>
+      </header>
+
+      <main id="content" class="content" aria-live="polite">
+        <p class="muted-line">Yükleniyor...</p>
+      </main>
+
+      <section id="setup-notice" class="setup-notice hidden" aria-label="Bağlantı kurulumu">
+        <p class="setup-text">
+          Damla masaüstü uygulaması bağlı değil. Damla &rarr; Ayarlar &rarr; Tarayıcı Eklentisi
+          ekranına aşağıdaki kimliği yapıştırıp bağlayın.
+        </p>
+        <div class="id-row">
+          <code id="extension-id-value" class="id-code"></code>
+          <button id="copy-id-btn" type="button" class="btn-secondary">Kopyala</button>
+        </div>
+      </section>
+
+      <p id="feedback" class="feedback hidden" role="status"></p>
+    </div>
+
+    <script src="popup.js"></script>
+  </body>
+</html>

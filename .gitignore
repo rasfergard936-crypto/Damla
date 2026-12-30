@@ -19,6 +19,8 @@ ui/.vite/
 
 # Geçici ve indirilen ikili dosyalar / paket çıktıları
 _tmp_scaffold/
+/dist/
+crates/damla-app/bin/
 *.tmp
 *.bak
 *.exe

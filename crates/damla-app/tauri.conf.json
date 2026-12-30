@@ -2,7 +2,7 @@
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "Damla",
   "version": "0.1.0",
-  "identifier": "com.damla.app",
+  "identifier": "com.damla.desktop",
   "build": {
     "beforeDevCommand": "npm --prefix ../ui run dev",
     "devUrl": "http://localhost:1420",
@@ -27,8 +27,12 @@
   "bundle": {
     "active": true,
     "targets": "all",
+    "category": "Utility",
+    "shortDescription": "Sade masaüstü video ve ses indirici",
+    "longDescription": "Damla, tek tıkla çalışan sade masaüstü video ve ses indiricisidir.",
     "icon": [
       "icons/32x32.png",
+      "icons/64x64.png",
       "icons/128x128.png",
       "icons/128x128@2x.png",
       "icons/icon.icns",

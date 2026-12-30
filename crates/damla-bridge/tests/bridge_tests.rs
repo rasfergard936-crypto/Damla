@@ -831,3 +831,97 @@ fn binary_cli_register_status_unregister_and_wakeup_launch_work_end_to_end() {
         SystemAppWaker::with_binary(Path::new("/nonexistent/damla-app").to_path_buf());
     assert!(!missing_waker.wake_main_app());
 }
+
+#[cfg(unix)]
+#[test]
+fn appimage_ephemeral_mount_bridge_is_staged_atomically_to_persistent_bin_dir() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::Path;
+
+    use damla_bridge::{
+        is_ephemeral_mount_path, record_persistent_app_binary,
+        register_in_unix_config_root_with_persistent_dir,
+    };
+
+    assert!(is_ephemeral_mount_path(Path::new(
+        "/tmp/.mount_DamlaABC123/usr/bin/damla-bridge"
+    )));
+    assert!(!is_ephemeral_mount_path(Path::new(
+        "/home/user/.local/share/damla/bin/damla-bridge"
+    )));
+    assert!(!is_ephemeral_mount_path(Path::new("/usr/bin/damla-bridge")));
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let config_root = tmp.path().join("config");
+    let persistent_data_dir = tmp.path().join("share/damla");
+    let persistent_bin_dir = persistent_data_dir.join("bin");
+    fs::create_dir_all(config_root.join("google-chrome")).expect("chrome dir");
+
+    // Geçici AppImage mount yolunu birebir simüle et: `<tmp>/.mount_DamlaTest01/usr/bin/damla-bridge`
+    let mount_root = tmp.path().join(".mount_DamlaTest01");
+    let mount_bin_dir = mount_root.join("usr/bin");
+    fs::create_dir_all(&mount_bin_dir).expect("mount dir");
+    let ephemeral_bridge = mount_bin_dir.join("damla-bridge");
+    let payload = b"#!/bin/sh\necho damla-bridge-appimage\n";
+    fs::write(&ephemeral_bridge, payload).expect("write ephemeral bridge");
+
+    let report = register_in_unix_config_root_with_persistent_dir(
+        &config_root,
+        &ephemeral_bridge,
+        Some(&persistent_bin_dir),
+        Some("abcdefghijklmnopabcdefghijklmnop"),
+    )
+    .expect("appimage persistent registration");
+
+    let expected_persistent = fs::canonicalize(persistent_bin_dir.join("damla-bridge"))
+        .expect("persistent bridge must exist");
+    assert_eq!(report.binary_path, expected_persistent.to_string_lossy());
+    assert!(!report.binary_path.contains(".mount_"));
+
+    // 0o755 izin ve içerik doğrula
+    let mode = fs::metadata(&expected_persistent)
+        .expect("meta")
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_eq!(mode, 0o755);
+    assert_eq!(fs::read(&expected_persistent).expect("read"), payload);
+
+    // Geçici AppImage mount dizini silindikten sonra bile kayıt geçerli kalmalıdır!
+    fs::remove_dir_all(&mount_root).expect("unmount simulated appimage");
+    assert!(is_registered_in_unix_config_root(&config_root));
+
+    // Manifestte geçici `.mount_` yolu varsa `validate_manifest_file` geçersiz saymalıdır.
+    let fake_mount_dir = tmp.path().join(".mount_Stale99/usr/bin");
+    fs::create_dir_all(&fake_mount_dir).expect("fake mount");
+    let stale_bin = fake_mount_dir.join("damla-bridge");
+    fs::write(&stale_bin, b"stale").expect("stale");
+    let bad_manifest_path = tmp.path().join("bad-mount-manifest.json");
+    let bad_manifest = serde_json::json!({
+        "name": NATIVE_HOST_NAME,
+        "description": "Damla",
+        "path": stale_bin.to_string_lossy(),
+        "type": "stdio",
+        "allowed_origins": ["chrome-extension://abcdefghijklmnopabcdefghijklmnop/"]
+    });
+    fs::write(
+        &bad_manifest_path,
+        serde_json::to_vec_pretty(&bad_manifest).expect("json"),
+    )
+    .expect("write bad manifest");
+    assert!(
+        !validate_manifest_file(&bad_manifest_path).valid,
+        "geçici .mount_ yolunu işaret eden manifest geçersiz sayılmalı"
+    );
+
+    // Kalıcı AppImage yolu pointer kaydı geçici .mount_ yollarını reddetmeli, gerçek dosyayı kaydetmeli.
+    let fake_appimage = tmp.path().join("Damla.AppImage");
+    fs::write(&fake_appimage, b"fake-appimage").expect("fake appimage");
+    record_persistent_app_binary(&persistent_data_dir, &stale_bin).expect("ignore mount");
+    assert!(!persistent_data_dir.join("app_binary_path.txt").exists());
+    record_persistent_app_binary(&persistent_data_dir, &fake_appimage).expect("record appimage");
+    assert_eq!(
+        fs::read_to_string(persistent_data_dir.join("app_binary_path.txt")).expect("read pointer"),
+        fake_appimage.to_string_lossy()
+    );
+}

@@ -1,0 +1,120 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-and-test:
+    name: Test & Lint (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-22.04, windows-latest]
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Linux Tauri dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libwebkit2gtk-4.1-dev \
+            libayatana-appindicator3-dev \
+            librsvg2-dev \
+            patchelf \
+            libgtk-3-dev \
+            libssl-dev \
+            pkg-config
+
+      - name: Setup Rust stable
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: ui/package-lock.json
+
+      - name: Build and typecheck UI
+        working-directory: ui
+        run: |
+          npm ci
+          npx tsc --noEmit
+          npm run build
+
+      - name: Run Cargo workspace tests
+        run: cargo test --workspace
+
+      - name: Run Cargo Clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+  extension-and-audit:
+    name: Extension & Contract Audit
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Test MV3 extension
+        run: node --test scripts/test-extension.mjs
+
+      - name: Verify extension zip packaging
+        run: bash scripts/package-extension.sh dist/damla-extension.zip
+
+      - name: Verify security, anti-AI-slop, and packaging invariants
+        run: |
+          set -euo pipefail
+          # 1. Linux PR_SET_PDEATHSIG yasağı
+          if grep -rn "PR_SET_PDEATHSIG" crates/; then
+            echo "Hata: PR_SET_PDEATHSIG yasaktır." >&2
+            exit 1
+          fi
+          # 2. Üretim kodunda --cookies-from-browser yasağı (yorum ve #[cfg(test)] blokları hariç)
+          python3 - <<'PY'
+          import pathlib, sys
+          for path in pathlib.Path("crates").rglob("*.rs"):
+              if "tests" in path.parts:
+                  continue
+              text = path.read_text(encoding="utf-8")
+              prod = text.split("#[cfg(test)]", 1)[0]
+              for idx, line in enumerate(prod.splitlines(), 1):
+                  code = line.split("//", 1)[0]
+                  if "--cookies-from-browser" in code:
+                      print(f"Hata: {path}:{idx} içinde --cookies-from-browser yasaktır.", file=sys.stderr)
+                      sys.exit(1)
+          PY
+          # 3. Anti-AI-Slop CSS/Tailwind yasakları (ui/src/)
+          if grep -rnE "bg-gradient-|linear-gradient|radial-gradient|backdrop-blur|animate-bounce|animate-pulse|rounded-xl|rounded-2xl|rounded-3xl|\b(purple|violet|fuchsia|indigo|cyan)-" ui/src/; then
+            echo "Hata: ui/src altında yasaklı Anti-AI-Slop stili bulundu." >&2
+            exit 1
+          fi
+          # 4. Ana arayüzde sıfır teknik jargon denetimi (ui/src/)
+          if grep -rnE "\b(HLS|DASH|MKV|M3U8|MPD|FFmpeg|yt-dlp|Deno|N_m3u8DL-RE|Muxing|Sidecar|HTTP 206|stderr|exit code|RPS)\b" ui/src/; then
+            echo "Hata: ui/src altında yasaklı teknik jargon bulundu." >&2
+            exit 1
+          fi
+          # 5. installer/damla.iss içinde 4 harici araç gömülmemeli
+          if grep -iE '^Source:.*(yt-dlp|deno|N_m3u8DL-RE|ffmpeg|ffprobe)' installer/damla.iss; then
+            echo "Hata: installer/damla.iss harici araç gömemez." >&2
+            exit 1
+          fi
+          echo "OK: Tüm statik sözleşme denetimleri geçti."

@@ -78,3 +78,11 @@ export interface OpenSourceLicense {
   url: string;
   summary: string;
 }
+
+export interface BrowserExtensionStatus {
+  connected: boolean;
+  extension_id: string | null;
+  bridge_available: boolean;
+  browsers_registered: number;
+  message: string;
+}

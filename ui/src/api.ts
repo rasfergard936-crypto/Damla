@@ -7,6 +7,7 @@ import { openUrl } from "@tauri-apps/plugin-opener";
 import type {
   AppSettings,
   BootstrapStatusEvent,
+  BrowserExtensionStatus,
   DownloadJob,
   MediaFormat,
   OpenSourceLicense,
@@ -114,6 +115,27 @@ export async function getOpenSourceLicenses(): Promise<OpenSourceLicense[]> {
     return [];
   }
   return invoke<OpenSourceLicense[]>("get_open_source_licenses");
+}
+
+export async function getBrowserExtensionStatus(): Promise<BrowserExtensionStatus> {
+  if (!isTauriRuntime()) {
+    return {
+      connected: false,
+      extension_id: null,
+      bridge_available: false,
+      browsers_registered: 0,
+      message: "Bağlı değil",
+    };
+  }
+  return invoke<BrowserExtensionStatus>("get_browser_extension_status");
+}
+
+export async function registerBrowserExtension(
+  extensionId: string,
+): Promise<BrowserExtensionStatus> {
+  return invoke<BrowserExtensionStatus>("register_browser_extension", {
+    extensionId,
+  });
 }
 
 export async function readClipboardText(): Promise<string | null> {

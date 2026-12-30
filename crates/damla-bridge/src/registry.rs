@@ -2,7 +2,7 @@
 
 use std::fs::{self, File};
 use std::io::{self, Write};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
 
 use damla_shared::{NATIVE_HOST_DESCRIPTION, NATIVE_HOST_NAME};
@@ -155,6 +155,103 @@ pub fn strip_windows_verbatim_prefix(raw: &str) -> String {
     raw.to_owned()
 }
 
+/// Linux AppImage geçici FUSE bağlama yolunu (`/tmp/.mount_...` vb.) tespit eder.
+///
+/// Bu yollar uygulama kapandığında kaybolduğu için Native Messaging manifest'ine doğrudan
+/// yazılmamalıdır; önce kalıcı `~/.local/share/damla/bin/damla-bridge` yoluna kopyalanır.
+pub fn is_ephemeral_mount_path(path: &Path) -> bool {
+    path.components().any(|component| match component {
+        Component::Normal(part) => part.to_string_lossy().starts_with(".mount_"),
+        _ => false,
+    })
+}
+
+fn is_ephemeral_runtime_path(path: &Path) -> bool {
+    if is_ephemeral_mount_path(path) {
+        return true;
+    }
+    #[cfg(unix)]
+    if let Some(appdir) = std::env::var_os("APPDIR").filter(|v| !v.is_empty()) {
+        let appdir_path = PathBuf::from(appdir);
+        if path.starts_with(&appdir_path) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Çalıştırılabilir bir ikiliyi hedef dizine `.tmp` → `sync_all` → Unix `0o755` → atomik rename
+/// sırasıyla kopyalar.
+pub fn copy_executable_atomic(src: &Path, dst: &Path) -> io::Result<()> {
+    if let Some(parent) = dst.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent)?;
+    }
+
+    let tmp_path = temp_path_for(dst);
+    let copy_result = (|| -> io::Result<()> {
+        let mut reader = File::open(src)?;
+        let mut writer = File::create(&tmp_path)?;
+        io::copy(&mut reader, &mut writer)?;
+        writer.sync_all()?;
+        drop(writer);
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o755))?;
+        }
+
+        atomic_rename_with_retry(&tmp_path, dst)?;
+        Ok(())
+    })();
+
+    if copy_result.is_err() {
+        let _ = fs::remove_file(&tmp_path);
+    }
+    copy_result
+}
+
+/// Kaynak `damla-bridge` ikilisi geçici bir AppImage mount yolundaysa (`/tmp/.mount_...` veya
+/// `$APPDIR`), belirtilen kalıcı `bin` dizinine (`<persistent_bin_dir>/damla-bridge`) atomik
+/// ve `0o755` izinle kopyalayıp o kalıcı yolu döndürür.
+pub fn ensure_persistent_bridge_binary_in_dir(
+    source_binary: &Path,
+    persistent_bin_dir: &Path,
+) -> Result<PathBuf, RegistryError> {
+    if !source_binary.is_file() {
+        return Err(RegistryError::MissingBinary(source_binary.to_path_buf()));
+    }
+
+    #[cfg(unix)]
+    if is_ephemeral_runtime_path(source_binary) {
+        let target = persistent_bin_dir.join("damla-bridge");
+        let same_target = fs::canonicalize(source_binary)
+            .ok()
+            .zip(fs::canonicalize(&target).ok())
+            .is_some_and(|(a, b)| a == b);
+
+        if !same_target {
+            copy_executable_atomic(source_binary, &target).map_err(|source| RegistryError::Io {
+                path: target.to_string_lossy().into_owned(),
+                source,
+            })?;
+        }
+        return Ok(target);
+    }
+
+    let _ = persistent_bin_dir;
+    Ok(source_binary.to_path_buf())
+}
+
+/// Varsayılan kalıcı araç dizinini (`~/.local/share/damla/bin`) çözümler.
+pub fn resolve_default_persistent_bin_dir() -> Result<PathBuf, RegistryError> {
+    damla_shared::resolve_default_data_dir()
+        .map(|dir| dir.join("bin"))
+        .ok_or(RegistryError::MissingBaseDir)
+}
+
 /// İkili dosya yolunu kanonikleştirir, diskte var olduğunu doğrular ve Windows `\\?\` önekini temizler.
 pub fn normalize_manifest_binary_path(path: &Path) -> Result<String, RegistryError> {
     if !path.is_file() {
@@ -183,6 +280,7 @@ pub fn validate_manifest_file(manifest_path: &Path) -> ManifestValidation {
     let clean_path_ref = Path::new(&clean_path);
     let binary_is_absolute = clean_path_ref.is_absolute();
     let binary_exists = !clean_path.trim().is_empty() && clean_path_ref.is_file();
+    let ephemeral_mount = is_ephemeral_mount_path(clean_path_ref);
 
     let origins_valid = !manifest.allowed_origins.is_empty()
         && manifest
@@ -194,6 +292,7 @@ pub fn validate_manifest_file(manifest_path: &Path) -> ManifestValidation {
         && manifest.host_type == "stdio"
         && origins_valid
         && !has_verbatim_prefix
+        && !ephemeral_mount
         && binary_is_absolute
         && binary_exists;
 
@@ -316,14 +415,24 @@ fn build_allowed_origins(
 /// Linux / Unix: Verilen yapılandırma kökünde (`~/.config`) mevcut tarayıcı dizinlerine
 /// `com.damla.bridge.json` manifestini atomik `.tmp` rename ile kurar.
 ///
-/// Desteklenen tarayıcı klasörlerinden en az biri mevcutsa yalnızca mevcut olanlara kurulur;
-/// henüz hiçbiri oluşmamışsa (temiz ortam) tüm 4 desteklenen tarayıcı için kurulur.
-pub fn register_in_unix_config_root(
+/// İkili geçici bir AppImage mount yolundaysa önce kalıcı `persistent_bin_dir/damla-bridge`
+/// yoluna (`0o755`, atomik) kopyalanıp manifest'e o kalıcı yol yazılır.
+pub fn register_in_unix_config_root_with_persistent_dir(
     config_root: &Path,
     bridge_binary: &Path,
+    persistent_bin_dir: Option<&Path>,
     extension_id: Option<&str>,
 ) -> Result<RegistrationReport, RegistryError> {
-    let binary_path = normalize_manifest_binary_path(bridge_binary)?;
+    let effective_binary = if let Some(bin_dir) = persistent_bin_dir {
+        ensure_persistent_bridge_binary_in_dir(bridge_binary, bin_dir)?
+    } else if is_ephemeral_runtime_path(bridge_binary) {
+        let default_bin_dir = resolve_default_persistent_bin_dir()?;
+        ensure_persistent_bridge_binary_in_dir(bridge_binary, &default_bin_dir)?
+    } else {
+        bridge_binary.to_path_buf()
+    };
+
+    let binary_path = normalize_manifest_binary_path(&effective_binary)?;
     let existing_origins = first_existing_unix_origins(config_root);
     let allowed_origins = build_allowed_origins(extension_id, existing_origins)?;
 
@@ -358,6 +467,19 @@ pub fn register_in_unix_config_root(
         allowed_origins,
         written_locations,
     })
+}
+
+/// Linux / Unix: Verilen yapılandırma kökünde (`~/.config`) mevcut tarayıcı dizinlerine
+/// `com.damla.bridge.json` manifestini atomik `.tmp` rename ile kurar.
+///
+/// Desteklenen tarayıcı klasörlerinden en az biri mevcutsa yalnızca mevcut olanlara kurulur;
+/// henüz hiçbiri oluşmamışsa (temiz ortam) tüm 4 desteklenen tarayıcı için kurulur.
+pub fn register_in_unix_config_root(
+    config_root: &Path,
+    bridge_binary: &Path,
+    extension_id: Option<&str>,
+) -> Result<RegistrationReport, RegistryError> {
+    register_in_unix_config_root_with_persistent_dir(config_root, bridge_binary, None, extension_id)
 }
 
 /// Linux / Unix: Desteklenen 4 tarayıcı dizinindeki tüm `com.damla.bridge.json` manifestlerini kaldırır.
@@ -477,6 +599,33 @@ pub fn register_for_binary(
 
     #[cfg(windows)]
     {
+        register_windows(bridge_binary, extension_id)
+    }
+}
+
+/// Belirtilen `damla-bridge` ikilisi ve kalıcı `bin` dizini ile platform kaydını yapar.
+///
+/// Linux'ta `bridge_binary` geçici bir AppImage mount yolundaysa önce `persistent_bin_dir/damla-bridge`
+/// yoluna (`0o755`, atomik) kopyalanır ve manifest'e o kalıcı yol yazılır.
+pub fn register_for_binary_with_persistent_dir(
+    bridge_binary: &Path,
+    persistent_bin_dir: &Path,
+    extension_id: Option<&str>,
+) -> Result<RegistrationReport, RegistryError> {
+    #[cfg(unix)]
+    {
+        let config_root = resolve_unix_config_root()?;
+        register_in_unix_config_root_with_persistent_dir(
+            &config_root,
+            bridge_binary,
+            Some(persistent_bin_dir),
+            extension_id,
+        )
+    }
+
+    #[cfg(windows)]
+    {
+        let _ = persistent_bin_dir;
         register_windows(bridge_binary, extension_id)
     }
 }

@@ -2,6 +2,7 @@
 
 pub mod bootstrap;
 pub mod bridge_inbox;
+pub mod bridge_setup;
 pub mod db;
 pub mod engine;
 pub mod ipc;
@@ -89,6 +90,8 @@ pub fn run() {
             ipc::get_settings,
             ipc::save_settings,
             ipc::get_open_source_licenses,
+            ipc::get_browser_extension_status,
+            ipc::register_browser_extension,
         ])
         .setup(move |app| {
             let paths =
@@ -96,6 +99,7 @@ pub fn run() {
             paths
                 .ensure_dirs()
                 .map_err(|e| Box::new(e) as Box<dyn std::error::Error>)?;
+            bridge_setup::persist_app_launcher_path(&paths);
 
             let db_path = paths.db_path.clone();
             let (db, recovered) =

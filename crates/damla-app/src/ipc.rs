@@ -15,6 +15,10 @@ use tokio::sync::broadcast;
 
 use crate::AppState;
 use crate::bootstrap::{BootstrapStatusEvent, classify_tool_error};
+use crate::bridge_setup::{
+    BrowserExtensionStatus, inspect_browser_extension_status,
+    register_browser_extension as register_browser_extension_impl,
+};
 use crate::engine::{DownloadOrchestrator, OrchestratorError, OrchestratorEvent};
 use crate::licenses::{OpenSourceLicense, open_source_licenses};
 
@@ -417,6 +421,40 @@ pub async fn save_settings(
 #[tauri::command]
 pub fn get_open_source_licenses() -> Vec<OpenSourceLicense> {
     open_source_licenses()
+}
+
+#[tauri::command]
+pub async fn get_browser_extension_status(
+    state: State<'_, Arc<AppState>>,
+) -> Result<BrowserExtensionStatus, String> {
+    let paths = state.paths.clone();
+    tokio::task::spawn_blocking(move || inspect_browser_extension_status(&paths))
+        .await
+        .map_err(|_| "Tarayıcı bağlantısı denetlenemedi.".to_owned())
+}
+
+#[tauri::command]
+pub async fn register_browser_extension(
+    state: State<'_, Arc<AppState>>,
+    extension_id: String,
+) -> Result<BrowserExtensionStatus, String> {
+    let paths = state.paths.clone();
+    let logger = state.logger.clone();
+    let result =
+        tokio::task::spawn_blocking(move || register_browser_extension_impl(&paths, &extension_id))
+            .await
+            .map_err(|_| "Tarayıcı bağlantısı kaydedilemedi.".to_owned())?;
+
+    if let Err(ref err) = result {
+        logger
+            .warn(
+                None,
+                format!("tarayıcı eklentisi kaydı tamamlanamadı: {err}"),
+            )
+            .await;
+    }
+
+    result
 }
 
 async fn resolve_completed_output_path(

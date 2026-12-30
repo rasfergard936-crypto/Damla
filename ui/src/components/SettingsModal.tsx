@@ -1,14 +1,25 @@
 import { useEffect, useState } from "react";
-import { ChevronDown, ChevronRight, ExternalLink, FolderOpen, RefreshCw, X } from "lucide-react";
+import {
+  ChevronDown,
+  ChevronRight,
+  ExternalLink,
+  FolderOpen,
+  Link2,
+  RefreshCw,
+  X,
+} from "lucide-react";
 
 import {
   checkToolUpdates,
+  getBrowserExtensionStatus,
   getOpenSourceLicenses,
   openExternalUrl,
   pickDownloadFolder,
+  registerBrowserExtension,
 } from "../api";
 import type {
   AppSettings,
+  BrowserExtensionStatus,
   OpenSourceLicense,
   SpeedLimit,
   SubtitleMode,
@@ -53,21 +64,44 @@ export function SettingsModal({
   const [updateIsError, setUpdateIsError] = useState(false);
   const [showLicenses, setShowLicenses] = useState(false);
   const [licenses, setLicenses] = useState<OpenSourceLicense[]>([]);
+  const [extStatus, setExtStatus] = useState<BrowserExtensionStatus | null>(null);
+  const [extIdInput, setExtIdInput] = useState("");
+  const [extBusy, setExtBusy] = useState(false);
+  const [extFeedback, setExtFeedback] = useState<string | null>(null);
+  const [extFeedbackError, setExtFeedbackError] = useState(false);
 
   useEffect(() => {
     if (!open) {
       setSavingError(null);
       setUpdateMessage(null);
       setUpdateIsError(false);
+      setExtFeedback(null);
+      setExtFeedbackError(false);
       return;
     }
+    let cancelled = false;
+    void getBrowserExtensionStatus()
+      .then((status) => {
+        if (cancelled) {
+          return;
+        }
+        setExtStatus(status);
+        if (status.extension_id) {
+          setExtIdInput((prev) => (prev.trim().length === 0 ? status.extension_id ?? "" : prev));
+        }
+      })
+      .catch(() => {});
+
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key === "Escape") {
         onClose();
       }
     };
     window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
+    return () => {
+      cancelled = true;
+      window.removeEventListener("keydown", onKeyDown);
+    };
   }, [open, onClose]);
 
   useEffect(() => {
@@ -115,6 +149,36 @@ export function SettingsModal({
       setUpdateIsError(true);
     } finally {
       setUpdatingTools(false);
+    }
+  };
+
+  const handleRegisterExtension = async () => {
+    const cleaned = extIdInput
+      .trim()
+      .toLowerCase()
+      .replace(/^chrome-extension:\/\//, "")
+      .replace(/\/+$/, "");
+
+    if (!/^[a-p]{32}$/.test(cleaned)) {
+      setExtFeedback("Eklenti kimliği 32 küçük harften (a-p) oluşmalıdır.");
+      setExtFeedbackError(true);
+      return;
+    }
+
+    setExtBusy(true);
+    setExtFeedback(null);
+    setExtFeedbackError(false);
+    try {
+      const updated = await registerBrowserExtension(cleaned);
+      setExtStatus(updated);
+      setExtIdInput(updated.extension_id ?? cleaned);
+      setExtFeedback(updated.message);
+      setExtFeedbackError(false);
+    } catch (err) {
+      setExtFeedback(formatErrorMessage(err));
+      setExtFeedbackError(true);
+    } finally {
+      setExtBusy(false);
     }
   };
 
@@ -241,6 +305,92 @@ export function SettingsModal({
                 </button>
               ))}
             </div>
+          </section>
+
+          <section className="space-y-2.5 py-3.5">
+            <div className="flex items-center justify-between gap-3">
+              <span className="text-xs font-medium text-[var(--damla-text)]">
+                Tarayıcı Eklentisi
+              </span>
+              <span className="inline-flex items-center gap-1.5 text-xs text-[var(--damla-text-secondary)]">
+                <span
+                  aria-hidden="true"
+                  className={
+                    extStatus?.connected
+                      ? "h-2 w-2 rounded-full bg-[var(--damla-success)]"
+                      : "h-2 w-2 rounded-full bg-[var(--damla-border)]"
+                  }
+                />
+                <span
+                  className={
+                    extStatus?.connected
+                      ? "font-medium text-[var(--damla-success)]"
+                      : "text-[var(--damla-text-secondary)]"
+                  }
+                >
+                  {extStatus ? extStatus.message : "Kontrol ediliyor..."}
+                </span>
+              </span>
+            </div>
+
+            <ol className="space-y-1 text-xs leading-relaxed text-[var(--damla-text-secondary)]">
+              <li>1. İndirdiğiniz eklenti arşivini bir klasöre çıkarın.</li>
+              <li>
+                2. Tarayıcınızda uzantılar sayfasını açıp Geliştirici Modu&apos;nu etkinleştirin ve
+                &quot;Paketsiz öğe yükle&quot; ile klasörü seçin.
+              </li>
+              <li>
+                3. Oluşan 32 karakterli Eklenti Kimliğini aşağıya yapıştırıp &quot;Bağla / Onar&quot;
+                düğmesine basın.
+              </li>
+            </ol>
+
+            <div className="flex items-center gap-2">
+              <input
+                type="text"
+                value={extIdInput}
+                onChange={(event) => {
+                  setExtIdInput(event.target.value);
+                  if (extFeedback) {
+                    setExtFeedback(null);
+                  }
+                }}
+                onKeyDown={(event) => {
+                  if (event.key === "Enter" && !extBusy) {
+                    event.preventDefault();
+                    void handleRegisterExtension();
+                  }
+                }}
+                placeholder="32 karakterli eklenti kimliği"
+                aria-label="Eklenti Kimliği"
+                spellCheck={false}
+                autoComplete="off"
+                maxLength={64}
+                className="h-8 min-w-0 flex-1 rounded-md border border-[var(--damla-border)] bg-[var(--damla-bg)] px-2.5 font-mono text-xs text-[var(--damla-text)] placeholder:font-sans placeholder:text-[var(--damla-text-secondary)] focus:border-[var(--damla-text)] focus:outline-none tabular-nums"
+              />
+              <button
+                type="button"
+                disabled={extBusy}
+                onClick={() => void handleRegisterExtension()}
+                className="inline-flex h-8 shrink-0 cursor-pointer items-center gap-1.5 rounded-md border border-[var(--damla-border)] bg-[var(--damla-surface)] px-3 text-xs font-medium text-[var(--damla-text)] transition-colors hover:bg-[var(--damla-bg)] disabled:cursor-not-allowed disabled:opacity-50"
+              >
+                <Link2 className="h-3.5 w-3.5" strokeWidth={1.75} />
+                {extBusy ? "Bağlanıyor..." : "Bağla / Onar"}
+              </button>
+            </div>
+
+            {extFeedback && (
+              <p
+                role={extFeedbackError ? "alert" : "status"}
+                className={
+                  extFeedbackError
+                    ? "text-xs text-[var(--damla-error)]"
+                    : "text-xs text-[var(--damla-success)]"
+                }
+              >
+                {extFeedback}
+              </p>
+            )}
           </section>
 
           <section className="space-y-2 py-3.5">

@@ -1,13 +1,19 @@
 #![forbid(unsafe_code)]
 
+use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
-use damla_shared::BRIDGE_WAKEUP_ARG;
+use damla_shared::{BRIDGE_WAKEUP_ARG, resolve_default_data_dir};
+
+use crate::registry::{is_ephemeral_mount_path, write_file_atomic};
 
 /// İsteğe bağlı ortam değişkeni geçersiz kılması (testler ve özel kurulumlar için).
 pub const ENV_APP_BINARY: &str = "DAMLA_APP_BIN";
+
+/// AppImage gibi taşınabilir kurulumlarda kalıcı ana uygulama yolunu saklayan dosya adı.
+pub const APP_BINARY_POINTER_FILE: &str = "app_binary_path.txt";
 
 /// Windows `CREATE_BREAKAWAY_FROM_JOB` bayrağı (Chrome Native Messaging Job Object'ten ayrılma).
 pub const WIN_CREATE_BREAKAWAY_FROM_JOB: u32 = 0x0100_0000;
@@ -78,6 +84,31 @@ impl AppWaker for SystemAppWaker {
     }
 }
 
+/// Kalıcı ana Damla uygulama yolunu (`APPIMAGE` veya kurulu ikili) `<data_dir>/app_binary_path.txt`
+/// dosyasına atomik olarak kaydeder; geçici `.mount_` yolları asla kaydedilmez.
+pub fn record_persistent_app_binary(data_dir: &Path, app_binary: &Path) -> io::Result<()> {
+    if is_ephemeral_mount_path(app_binary) || !app_binary.is_file() {
+        return Ok(());
+    }
+    let pointer_path = data_dir.join(APP_BINARY_POINTER_FILE);
+    let clean_path = app_binary.to_string_lossy();
+    write_file_atomic(&pointer_path, clean_path.as_bytes())
+}
+
+fn read_recorded_app_binary(data_dir: &Path) -> Option<PathBuf> {
+    let raw = fs::read_to_string(data_dir.join(APP_BINARY_POINTER_FILE)).ok()?;
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let candidate = PathBuf::from(trimmed);
+    if !is_ephemeral_mount_path(&candidate) && candidate.is_file() {
+        Some(candidate)
+    } else {
+        None
+    }
+}
+
 /// Çalıştırılabilir ana Damla masaüstü uygulamasının yolunu çözümler.
 pub fn discover_app_binary(bridge_exe: Option<&Path>) -> Option<PathBuf> {
     if let Some(raw) = std::env::var_os(ENV_APP_BINARY)
@@ -105,6 +136,12 @@ pub fn discover_app_binary_from_bridge_exe(bridge_exe: Option<&Path>) -> Option<
                 return Some(candidate);
             }
         }
+    }
+
+    if let Some(data_dir) = resolve_default_data_dir()
+        && let Some(recorded) = read_recorded_app_binary(&data_dir)
+    {
+        return Some(recorded);
     }
 
     #[cfg(unix)]

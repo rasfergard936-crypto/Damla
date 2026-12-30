@@ -15,15 +15,18 @@ pub use host::{handle_raw_message, handle_request, run_native_host_loop};
 pub use registry::{
     BrowserRegistrationEntry, MANIFEST_FILE_NAME, ManifestValidation, NativeHostManifest,
     RegistrationReport, RegistrationStatus, RegistryError, UNIX_BROWSER_DIRS, UnregisterReport,
-    WINDOWS_BROWSER_REGISTRY_KEYS, atomic_rename_with_retry, is_registered,
+    WINDOWS_BROWSER_REGISTRY_KEYS, atomic_rename_with_retry, copy_executable_atomic,
+    ensure_persistent_bridge_binary_in_dir, is_ephemeral_mount_path, is_registered,
     is_registered_in_unix_config_root, normalize_manifest_binary_path, register,
-    register_for_binary, register_in_unix_config_root, registration_status,
-    registration_status_in_unix_config_root, strip_windows_verbatim_prefix, unregister,
-    unregister_in_unix_config_root, validate_manifest_file, write_file_atomic,
+    register_for_binary, register_for_binary_with_persistent_dir, register_in_unix_config_root,
+    register_in_unix_config_root_with_persistent_dir, registration_status,
+    registration_status_in_unix_config_root, resolve_default_persistent_bin_dir,
+    strip_windows_verbatim_prefix, unregister, unregister_in_unix_config_root,
+    validate_manifest_file, write_file_atomic,
 };
 pub use wakeup::{
-    AppWaker, ENV_APP_BINARY, SystemAppWaker, WIN_CREATE_BREAKAWAY_FROM_JOB,
-    WIN_CREATE_NEW_PROCESS_GROUP, WIN_DETACHED_PROCESS, discover_app_binary,
-    discover_app_binary_from_bridge_exe, spawn_detached_wakeup, spawn_detached_with_args,
-    windows_wakeup_creation_flags,
+    APP_BINARY_POINTER_FILE, AppWaker, ENV_APP_BINARY, SystemAppWaker,
+    WIN_CREATE_BREAKAWAY_FROM_JOB, WIN_CREATE_NEW_PROCESS_GROUP, WIN_DETACHED_PROCESS,
+    discover_app_binary, discover_app_binary_from_bridge_exe, record_persistent_app_binary,
+    spawn_detached_wakeup, spawn_detached_with_args, windows_wakeup_creation_flags,
 };
