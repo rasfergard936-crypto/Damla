@@ -773,12 +773,14 @@ fn binary_cli_register_status_unregister_and_wakeup_launch_work_end_to_end() {
 
     // 5) Gerçek detached `--bridge-wakeup` başlatması ve `bridge_inbox` yazımı.
     let wakeup_marker = tmp.path().join("wakeup_args.txt");
+    let wakeup_marker_tmp = tmp.path().join("wakeup_args.txt.tmp");
     let fake_app = tmp.path().join("fake-damla-app");
     fs::write(
         &fake_app,
         format!(
-            "#!/bin/sh\nprintf '%s' \"$*\" > \"{}\"\n",
-            wakeup_marker.display()
+            "#!/bin/sh\nprintf '%s' \"$*\" > \"{tmp}\" && mv \"{tmp}\" \"{final_path}\"\n",
+            tmp = wakeup_marker_tmp.display(),
+            final_path = wakeup_marker.display()
         ),
     )
     .expect("write fake app");

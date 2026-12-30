@@ -63,13 +63,13 @@ Faz A4 canlı doğrulama ve masaüstü başlatma koşusu sırasında yalnızca g
 ### Senaryo 1 — YouTube Videosu → `Video (MP4)` `1080p` (`e2e_01_youtube_mp4_1080p`)
 - **Durum:** **PASS**
 - **Kaynak URL:** `https://www.youtube.com/watch?v=K4TOrB7at0Y`
-- **Rota:** Rota 2 (`yt-dlp` + `--js-runtimes deno:/home/halil/.local/share/damla/bin/deno`)
+- **Rota:** Rota 2 (`yt-dlp` + `--js-runtimes deno:~/.local/share/damla/bin/deno`)
 - **Gerçek `deno` Çalışma Kanıtı:**
   ```text
   [debug] JS runtimes: deno-2.9.10
   [debug] [youtube] [jsc] JS Challenge Providers: bun (unavailable), deno, node (unavailable), quickjs (unavailable)
   [youtube] [jsc:deno] Solving JS challenges using deno
-  [debug] [youtube] [jsc:deno] Running deno: /home/halil/.local/share/damla/bin/deno run --ext=js --no-code-cache --no-prompt --no-remote --no-lock --node-modules-dir=none --no-config --no-npm --cached-only -
+  [debug] [youtube] [jsc:deno] Running deno: ~/.local/share/damla/bin/deno run --ext=js --no-code-cache --no-prompt --no-remote --no-lock --node-modules-dir=none --no-config --no-npm --cached-only -
   ```
 - **Gelen `META|` Üstverisi:**
   - `title`: `"Demo Background Sample Video"`
@@ -160,15 +160,15 @@ Faz A4 canlı doğrulama ve masaüstü başlatma koşusu sırasında yalnızca g
 - **8a — Rota 2 (`yt-dlp` PyInstaller 2 süreçli grup):**
   - İptal öncesi canlı `ps -eo pid,ppid,pgid,stat,comm,args` çıktısı:
     ```text
-    19400   19395   19400 S    yt-dlp  /home/halil/.local/share/damla/bin/yt-dlp ...
-    19404   19400   19400 S    yt-dlp  /home/halil/.local/share/damla/bin/yt-dlp ...
+    19400   19395   19400 S    yt-dlp  ~/.local/share/damla/bin/yt-dlp ...
+    19404   19400   19400 S    yt-dlp  ~/.local/share/damla/bin/yt-dlp ...
     ```
     *(Ebeveyn ve çocuk süreçlerin tamamı `CommandExt::process_group(0)` sayesinde aynı `PGID=19400` altında.)*
   - `cancel_job` sonrası: durum `Failed` (`"İndirme iptal edildi."`), `ps` taraması **boş (`''`)**, `processes.active_count() == 0`, `work_dir` diskten tamamen silindi.
 - **8b — Rota 1 (`N_m3u8DL-RE`):**
   - İptal öncesi canlı `ps` çıktısı:
     ```text
-    19438   19395   19438 Sl   N_m3u8DL-RE  /home/halil/.local/share/damla/bin/N_m3u8DL-RE ...
+    19438   19395   19438 Sl   N_m3u8DL-RE  ~/.local/share/damla/bin/N_m3u8DL-RE ...
     ```
   - `cancel_job` sonrası: `ps` taraması **boş (`''`)**, `processes.active_count() == 0`, `work_dir` diskten tamamen silindi, hedef indirme klasörü tamamen boş.
 

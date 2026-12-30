@@ -27,10 +27,17 @@ cp "$REPO_ROOT/target/release/damla-bridge" "$STAGED_BRIDGE"
 chmod 0755 "$STAGED_BRIDGE"
 
 echo "[3/4] Linux .AppImage ve .deb paketleri üretiliyor (NO_STRIP=true)..."
+TAURI_CONFIG_ARGS=(--config tauri.release.conf.json)
+RAW_VERSION="${APP_VERSION:-}"
+RAW_VERSION="${RAW_VERSION#v}"
+if [[ "$RAW_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+([+-][0-9A-Za-z.-]+)?$ ]]; then
+  echo "  Sürüm etiketi uygulanıyor: $RAW_VERSION"
+  TAURI_CONFIG_ARGS+=(--config "{\"version\":\"$RAW_VERSION\"}")
+fi
 (
   cd "$APP_DIR"
   NO_STRIP=true APPIMAGE_EXTRACT_AND_RUN=1 "$REPO_ROOT/ui/node_modules/.bin/tauri" build \
-    --config tauri.release.conf.json \
+    "${TAURI_CONFIG_ARGS[@]}" \
     --bundles appimage,deb
 )
 
