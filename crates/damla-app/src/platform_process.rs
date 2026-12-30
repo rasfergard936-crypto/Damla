@@ -4,9 +4,7 @@ use std::collections::HashMap;
 use std::process::{ExitStatus, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::Duration;
-#[cfg(unix)]
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use thiserror::Error;
 use tokio::io::AsyncReadExt;
@@ -15,7 +13,6 @@ use tokio::process::{Child, ChildStderr, ChildStdout, Command};
 /// Unix süreç grubuna zarif kapanma (SIGTERM) sonrası zorla kapatma (SIGKILL)
 /// öncesinde tanınan standart bekleme süresi.
 pub const DEFAULT_GRACE_PERIOD: Duration = Duration::from_secs(2);
-#[cfg(unix)]
 const POLL_INTERVAL: Duration = Duration::from_millis(25);
 
 #[derive(Debug, Error)]
@@ -507,7 +504,8 @@ impl ManagedChild {
 
             let reap_deadline = Instant::now() + Duration::from_secs(1);
             while Instant::now() < reap_deadline {
-                if !matches!(self.child.try_wait(), Ok(None)) {
+                let child_reaped = !matches!(self.child.try_wait(), Ok(None));
+                if child_reaped && !process_group_alive(pgid) {
                     break;
                 }
                 tokio::time::sleep(POLL_INTERVAL).await;
@@ -518,7 +516,8 @@ impl ManagedChild {
         {
             self.job.terminate_and_close();
             let _ = self.child.start_kill();
-            let _ = self.child.try_wait();
+            // Sürecin çekirdek düzeyinde kapanıp NTFS dosya tanıtıcılarını serbest bırakmasını bekle.
+            let _ = tokio::time::timeout(Duration::from_secs(2), self.child.wait()).await;
         }
 
         self.cleaned = true;
@@ -555,7 +554,8 @@ impl ManagedChild {
 
             let reap_deadline = Instant::now() + Duration::from_secs(1);
             while Instant::now() < reap_deadline {
-                if !matches!(self.child.try_wait(), Ok(None)) {
+                let child_reaped = !matches!(self.child.try_wait(), Ok(None));
+                if child_reaped && !process_group_alive(pgid) {
                     break;
                 }
                 std::thread::sleep(POLL_INTERVAL);
@@ -566,7 +566,14 @@ impl ManagedChild {
         {
             self.job.terminate_and_close();
             let _ = self.child.start_kill();
-            let _ = self.child.try_wait();
+            let reap_deadline = Instant::now() + Duration::from_secs(1);
+            while Instant::now() < reap_deadline {
+                let child_reaped = !matches!(self.child.try_wait(), Ok(None));
+                if child_reaped && !process_group_alive(pgid) {
+                    break;
+                }
+                std::thread::sleep(POLL_INTERVAL);
+            }
         }
 
         self.registry.unregister(self.token);

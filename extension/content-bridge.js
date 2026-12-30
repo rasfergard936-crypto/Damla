@@ -25,7 +25,8 @@
   }
 
   try {
-    if (isDirectHost(window.location.hostname)) {
+    // Yalnızca üst pencere doğrudan platformdaysa atla; 3. parti sitedeki gömülü iframe'ler çalışır.
+    if (window === window.top && isDirectHost(window.location.hostname)) {
       return;
     }
   } catch {
@@ -33,6 +34,41 @@
   }
 
   const CHANNEL = "damla-page-hook-v1";
+
+  function isHttpUrl(raw) {
+    if (typeof raw !== "string" || !raw) {
+      return false;
+    }
+    try {
+      const p = new URL(raw).protocol;
+      return p === "http:" || p === "https:";
+    } catch {
+      return false;
+    }
+  }
+
+  function getEffectivePageUrl() {
+    try {
+      if (isHttpUrl(window.location.href)) {
+        return window.location.href;
+      }
+      if (typeof document !== "undefined") {
+        if (isHttpUrl(document.baseURI)) {
+          return document.baseURI;
+        }
+        if (isHttpUrl(document.referrer)) {
+          return document.referrer;
+        }
+      }
+      const anc = window.location.ancestorOrigins && window.location.ancestorOrigins[0];
+      if (isHttpUrl(anc)) {
+        return anc;
+      }
+    } catch {
+      // sessizce devam
+    }
+    return "";
+  }
 
   function safeSendMessage(message) {
     try {
@@ -67,13 +103,14 @@
     if (!data || data.__damlaChannel !== CHANNEL) {
       return;
     }
-    const title = extractPageTitle();
+    const title = window === window.top ? extractPageTitle() : "";
+    const pageUrl = getEffectivePageUrl();
     if (data.kind === "drm") {
       safeSendMessage({
         type: "DAMLA_DRM_DETECTED",
         payload: {
           reason: data.payload?.reason || "eme",
-          pageUrl: window.location.href,
+          pageUrl: data.payload?.pageUrl || pageUrl,
         },
       });
     } else if (data.kind === "blob_manifest" && data.payload) {
@@ -81,6 +118,7 @@
         type: "DAMLA_BLOB_MANIFEST",
         payload: {
           ...data.payload,
+          pageUrl: data.payload.pageUrl || pageUrl,
           title,
         },
       });
@@ -89,6 +127,7 @@
         type: "DAMLA_MANIFEST_BODY",
         payload: {
           ...data.payload,
+          pageUrl: data.payload.pageUrl || pageUrl,
           title,
         },
       });
@@ -134,8 +173,8 @@
         width,
         height,
         durationSecs: duration,
-        pageUrl: window.location.href,
-        title: extractPageTitle(),
+        pageUrl: getEffectivePageUrl(),
+        title: window === window.top ? extractPageTitle() : "",
       },
     });
   }
@@ -187,16 +226,31 @@
         }
       }
 
-      sendResponse({
-        title: extractPageTitle(),
-        pageUrl: window.location.href,
+      const result = {
+        title: window === window.top ? extractPageTitle() : "",
+        pageUrl: getEffectivePageUrl(),
         width: bestWidth,
         height: bestHeight,
         durationSecs: bestDuration,
         sources: directSources,
-      });
+      };
+
+      if (window !== window.top) {
+        // Alt çerçeveler `sendResponse` yarışına girmez; buldukları videoları doğrudan mesajla iletir.
+        if (directSources.length > 0 || bestHeight >= 144) {
+          safeSendMessage({
+            type: "DAMLA_VIDEO_METADATA",
+            payload: result,
+          });
+        }
+        return false;
+      }
+
+      sendResponse(result);
     } catch {
-      sendResponse(null);
+      if (window === window.top) {
+        sendResponse(null);
+      }
     }
     return false;
   });

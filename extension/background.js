@@ -6,19 +6,23 @@ import {
   isAdOrTrackerUrl,
   isDirectPlatformUrl,
   isHttpUrl,
-  isSegmentOrNoiseUrl,
+  mergeStreamHeaders,
   parseManifestMetadata,
   sanitizeForwardHeaders,
+  stripUrlFragment,
   trimInlineManifestForStorage,
 } from "./lib/media-filter.js";
 
 const NATIVE_HOST_NAME = "com.damla.bridge";
 const MAX_STREAMS_PER_TAB = 12;
 const MAX_REQUEST_CACHE = 400;
+const MAX_RECENT_URL_HEADERS = 160;
+const RECENT_URL_HEADERS_TTL_MS = 15_000;
 const SEND_COOLDOWN_MS = 3000;
 const BADGE_BG_COLOR = "#2563EB";
 
 const pendingRequestHeaders = new Map();
+const recentUrlHeaders = new Map();
 const tabUrlCache = new Map();
 const tabLocks = new Map();
 const inFlightSends = new Map();
@@ -58,20 +62,59 @@ async function readTabState(tabId) {
   return res[key] || emptyTabState(tabUrlCache.get(tabId) || "");
 }
 
+function sortStreamsForRetention(streams) {
+  return streams.sort((a, b) => {
+    const masterDiff = (b.isMaster ? 1 : 0) - (a.isMaster ? 1 : 0);
+    if (masterDiff !== 0) {
+      return masterDiff;
+    }
+    const inlineDiff = (b.inlineManifest ? 1 : 0) - (a.inlineManifest ? 1 : 0);
+    if (inlineDiff !== 0) {
+      return inlineDiff;
+    }
+    return (b.detectedAt || 0) - (a.detectedAt || 0);
+  });
+}
+
 async function writeTabState(tabId, state) {
   const key = storageKeyForTab(tabId);
   state.updatedAt = Date.now();
   if (state.streams.length > MAX_STREAMS_PER_TAB) {
-    state.streams = state.streams
-      .sort((a, b) => (b.detectedAt || 0) - (a.detectedAt || 0))
-      .slice(0, MAX_STREAMS_PER_TAB);
+    state.streams = sortStreamsForRetention(state.streams).slice(0, MAX_STREAMS_PER_TAB);
   }
-  await chrome.storage.session.set({ [key]: state });
+  try {
+    await chrome.storage.session.set({ [key]: state });
+  } catch {
+    // 10 MB `chrome.storage.session` kotası dolarsa birincil dışı `inlineManifest` gövdelerini kırpıp tekrar dene.
+    const ranked = sortStreamsForRetention([...state.streams]);
+    for (let i = 1; i < ranked.length; i += 1) {
+      ranked[i] = { ...ranked[i], inlineManifest: null };
+    }
+    state.streams = ranked;
+    try {
+      await chrome.storage.session.set({ [key]: state });
+    } catch {
+      if (state.streams.length > 0) {
+        state.streams[0] = { ...state.streams[0], inlineManifest: null };
+        await chrome.storage.session.set({ [key]: state }).catch(() => {});
+      }
+    }
+  }
   await updateTabBadge(tabId, state);
+}
+
+function purgeRecentUrlHeadersForTab(tabId) {
+  const prefix = `${tabId}:`;
+  for (const key of recentUrlHeaders.keys()) {
+    if (key.startsWith(prefix)) {
+      recentUrlHeaders.delete(key);
+    }
+  }
 }
 
 async function clearTabState(tabId, newUrl = "") {
   const key = storageKeyForTab(tabId);
+  purgeRecentUrlHeadersForTab(tabId);
   await chrome.storage.session.remove(key);
   if (newUrl) {
     tabUrlCache.set(tabId, newUrl);
@@ -133,17 +176,62 @@ function getHeaderValue(headers, name) {
   return "";
 }
 
-function cacheRequestHeaders(requestId, headers) {
+function pruneRecentUrlHeaders(now = Date.now()) {
+  for (const [k, v] of recentUrlHeaders.entries()) {
+    if (v.expiresAt <= now) {
+      recentUrlHeaders.delete(k);
+    }
+  }
+  while (recentUrlHeaders.size > MAX_RECENT_URL_HEADERS) {
+    const oldestKey = recentUrlHeaders.keys().next().value;
+    if (oldestKey === undefined) {
+      break;
+    }
+    recentUrlHeaders.delete(oldestKey);
+  }
+}
+
+function cacheRequestHeaders(requestId, tabId, url, headers) {
   if (!requestId || !Array.isArray(headers)) {
     return;
   }
+  const clean = sanitizeForwardHeaders(headers);
   if (pendingRequestHeaders.size >= MAX_REQUEST_CACHE) {
     const oldestKey = pendingRequestHeaders.keys().next().value;
     if (oldestKey !== undefined) {
       pendingRequestHeaders.delete(oldestKey);
     }
   }
-  pendingRequestHeaders.set(requestId, sanitizeForwardHeaders(headers));
+  pendingRequestHeaders.set(requestId, clean);
+
+  if (tabId >= 0 && typeof url === "string" && clean.length > 0) {
+    const now = Date.now();
+    pruneRecentUrlHeaders(now);
+    const urlKey = `${tabId}:${url}`;
+    recentUrlHeaders.delete(urlKey);
+    recentUrlHeaders.set(urlKey, { headers: clean, expiresAt: now + RECENT_URL_HEADERS_TTL_MS });
+  }
+}
+
+function lookupRecentUrlHeaders(tabId, url) {
+  if (tabId < 0 || typeof url !== "string" || !url) {
+    return [];
+  }
+  const now = Date.now();
+  pruneRecentUrlHeaders(now);
+  const entry = recentUrlHeaders.get(`${tabId}:${url}`);
+  return entry ? entry.headers : [];
+}
+
+function computeManifestBaseUrl(rawUrl) {
+  if (!isHttpUrl(rawUrl)) {
+    return null;
+  }
+  try {
+    return new URL("./", rawUrl).href;
+  } catch {
+    return rawUrl;
+  }
 }
 
 function upsertStream(state, incoming) {
@@ -151,11 +239,21 @@ function upsertStream(state, incoming) {
   const idx = state.streams.findIndex((s) => s.canonicalKey === key || s.url === incoming.url);
   if (idx >= 0) {
     const prev = state.streams[idx];
+    const mergedHdr = mergeStreamHeaders(prev.headers, incoming.headers, {
+      prevAuthoritative: Boolean(prev.headersAuthoritative),
+      incomingAuthoritative: Boolean(incoming.headersAuthoritative),
+    });
+    const resolvedIsMaster = incoming.manifestParsed
+      ? Boolean(incoming.isMaster)
+      : prev.manifestParsed
+        ? Boolean(prev.isMaster)
+        : Boolean(prev.isMaster || incoming.isMaster);
     state.streams[idx] = {
       ...prev,
       ...incoming,
       canonicalKey: key,
-      isMaster: Boolean(prev.isMaster || incoming.isMaster),
+      manifestParsed: Boolean(prev.manifestParsed || incoming.manifestParsed),
+      isMaster: resolvedIsMaster,
       drm: Boolean(prev.drm || incoming.drm),
       isAudioOnly: Boolean(incoming.isAudioOnly ?? prev.isAudioOnly),
       resolutionHeight:
@@ -163,8 +261,8 @@ function upsertStream(state, incoming) {
       durationSecs: incoming.durationSecs ?? prev.durationSecs ?? null,
       contentLength:
         Math.max(prev.contentLength || 0, incoming.contentLength || 0) || null,
-      headers:
-        incoming.headers && incoming.headers.length > 0 ? incoming.headers : prev.headers || [],
+      headers: mergedHdr.headers,
+      headersAuthoritative: mergedHdr.headersAuthoritative,
       inlineManifest: incoming.inlineManifest || prev.inlineManifest || null,
       baseUrl: incoming.baseUrl || prev.baseUrl || null,
       pageUrl: incoming.pageUrl || prev.pageUrl || state.tabUrl || null,
@@ -172,11 +270,13 @@ function upsertStream(state, incoming) {
       detectedAt: Date.now(),
     };
   } else {
+    const initialHeaders = sanitizeForwardHeaders(incoming.headers);
     state.streams.push({
       id: `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`,
       canonicalKey: key,
       url: incoming.url,
       kind: incoming.kind,
+      manifestParsed: Boolean(incoming.manifestParsed),
       isMaster: Boolean(incoming.isMaster),
       drm: Boolean(incoming.drm),
       isAudioOnly: Boolean(incoming.isAudioOnly),
@@ -184,7 +284,8 @@ function upsertStream(state, incoming) {
       durationSecs: incoming.durationSecs ?? null,
       isLive: Boolean(incoming.isLive),
       contentLength: incoming.contentLength ?? null,
-      headers: incoming.headers || [],
+      headers: initialHeaders,
+      headersAuthoritative: initialHeaders.length > 0 && Boolean(incoming.headersAuthoritative),
       inlineManifest: incoming.inlineManifest || null,
       baseUrl: incoming.baseUrl || null,
       pageUrl: incoming.pageUrl || state.tabUrl || null,
@@ -205,7 +306,7 @@ function registerWebRequestListeners() {
     if (cachedTabUrl && isDirectPlatformUrl(cachedTabUrl).isDirect) {
       return;
     }
-    cacheRequestHeaders(details.requestId, details.requestHeaders);
+    cacheRequestHeaders(details.requestId, details.tabId, details.url, details.requestHeaders);
   };
 
   try {
@@ -219,11 +320,13 @@ function registerWebRequestListeners() {
 
   chrome.webRequest.onHeadersReceived.addListener(
     (details) => {
-      const headers = pendingRequestHeaders.get(details.requestId) || [];
+      const headers =
+        pendingRequestHeaders.get(details.requestId) ||
+        lookupRecentUrlHeaders(details.tabId, details.url);
       if (details.tabId < 0) {
         return;
       }
-      if (details.statusCode < 200 || details.statusCode >= 400) {
+      if ((details.statusCode < 200 || details.statusCode >= 300) && details.statusCode !== 304) {
         return;
       }
 
@@ -258,6 +361,7 @@ function registerWebRequestListeners() {
           isMaster: classified.isMasterHint,
           contentLength: classified.contentLength ?? null,
           headers,
+          headersAuthoritative: headers.length > 0,
           pageUrl: tabInfo.url,
           title: state.pageTitle || tabInfo.title || "",
         });
@@ -285,16 +389,30 @@ chrome.tabs.onRemoved.addListener((tabId) => {
 
 chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
   if (typeof changeInfo.url === "string") {
-    const prevUrl = tabUrlCache.get(tabId);
-    if (prevUrl !== changeInfo.url) {
-      void withTabLock(tabId, () => clearTabState(tabId, changeInfo.url));
-    }
+    const nextUrl = changeInfo.url;
+    void withTabLock(tabId, async () => {
+      const state = await readTabState(tabId);
+      const prevUrl = state.tabUrl || tabUrlCache.get(tabId) || "";
+      tabUrlCache.set(tabId, nextUrl);
+      // Yalnızca `#fragment` değiştiyse (veya SW uykudan uyandıktan sonra aynı sayfada `replaceState`)
+      // canlı akışları silme; gerçek sayfa geçişinde temizle.
+      if (prevUrl && stripUrlFragment(prevUrl) !== stripUrlFragment(nextUrl)) {
+        await clearTabState(tabId, nextUrl);
+      } else if (state.tabUrl !== nextUrl) {
+        state.tabUrl = nextUrl;
+        await writeTabState(tabId, state);
+      }
+    });
+  } else if (changeInfo.status === "loading") {
+    // Aynı URL'de F5 yenilemede eski süresi dolmuş akışları ve bayat DRM bayrağını temizle.
+    const nextUrl = tab?.url || tabUrlCache.get(tabId) || "";
+    void withTabLock(tabId, () => clearTabState(tabId, nextUrl));
   } else if (changeInfo.title && tab?.url) {
     tabUrlCache.set(tabId, tab.url);
     if (!isDirectPlatformUrl(tab.url).isDirect) {
       void withTabLock(tabId, async () => {
         const state = await readTabState(tabId);
-        if (state.tabUrl === tab.url && !state.pageTitle) {
+        if (stripUrlFragment(state.tabUrl) === stripUrlFragment(tab.url) && !state.pageTitle) {
           state.pageTitle = changeInfo.title;
           await writeTabState(tabId, state);
         }
@@ -396,6 +514,7 @@ async function handleGetPopupState() {
         for (const src of probe.sources) {
           const classified = classifyMediaCandidate({ url: src });
           if (classified) {
+            const recentHeaders = lookupRecentUrlHeaders(tabId, src);
             upsertStream(current, {
               url: src,
               kind: classified.kind,
@@ -404,7 +523,8 @@ async function handleGetPopupState() {
               durationSecs: probe.durationSecs ?? null,
               pageUrl,
               title: current.pageTitle || activeTab.title || "",
-              headers: [["Referer", pageUrl]],
+              headers: recentHeaders,
+              headersAuthoritative: recentHeaders.length > 0,
             });
           }
         }
@@ -439,6 +559,14 @@ async function handleGetPopupState() {
   };
 }
 
+function pruneInFlightSends(now = Date.now()) {
+  for (const [key, entry] of inFlightSends.entries()) {
+    if (!entry.inFlight && entry.until <= now) {
+      inFlightSends.delete(key);
+    }
+  }
+}
+
 async function handleSendToDamla(req) {
   const tabId = req?.tabId;
   const mode = req?.mode;
@@ -448,13 +576,16 @@ async function handleSendToDamla(req) {
     return { ok: false, message: "Geçerli sekme bulunamadı." };
   }
 
+  const now = Date.now();
+  pruneInFlightSends(now);
   const sendKey = `${tabId}:${mode}:${streamId || req?.pageUrl || ""}`;
   const existingLock = inFlightSends.get(sendKey);
-  if (existingLock && Date.now() - existingLock < SEND_COOLDOWN_MS) {
+  if (existingLock && (existingLock.inFlight || now < existingLock.until)) {
     return { ok: false, duplicate: true, message: "İstek zaten gönderiliyor." };
   }
-  inFlightSends.set(sendKey, Date.now());
+  inFlightSends.set(sendKey, { inFlight: true, until: 0 });
 
+  let keepCooldown = false;
   try {
     let payload = null;
 
@@ -484,8 +615,9 @@ async function handleSendToDamla(req) {
       }
 
       const headers = sanitizeForwardHeaders(stream.headers);
-      if (isHttpUrl(stream.pageUrl) && !headers.some(([k]) => k.toLowerCase() === "referer")) {
-        headers.push(["Referer", stream.pageUrl]);
+      const fallbackReferer = isHttpUrl(stream.pageUrl) ? stream.pageUrl : state.tabUrl;
+      if (isHttpUrl(fallbackReferer) && !headers.some(([k]) => k.toLowerCase() === "referer")) {
+        headers.push(["Referer", fallbackReferer]);
       }
 
       payload = {
@@ -507,7 +639,6 @@ async function handleSendToDamla(req) {
 
     const result = await sendNativeMessage(payload);
     if (!result.ok) {
-      inFlightSends.delete(sendKey);
       return {
         ok: false,
         notConnected: true,
@@ -517,6 +648,8 @@ async function handleSendToDamla(req) {
 
     const resp = result.response;
     if (resp && resp.type === "queued") {
+      keepCooldown = true;
+      inFlightSends.set(sendKey, { inFlight: false, until: Date.now() + SEND_COOLDOWN_MS });
       return {
         ok: true,
         inboxId: resp.inbox_id,
@@ -524,7 +657,6 @@ async function handleSendToDamla(req) {
       };
     }
 
-    inFlightSends.delete(sendKey);
     return {
       ok: false,
       message:
@@ -533,8 +665,11 @@ async function handleSendToDamla(req) {
           : "İndirme isteği iletilemedi.",
     };
   } catch {
-    inFlightSends.delete(sendKey);
     return { ok: false, message: "İndirme isteği gönderilirken beklenmeyen bir sorun oluştu." };
+  } finally {
+    if (!keepCooldown) {
+      inFlightSends.delete(sendKey);
+    }
   }
 }
 
@@ -544,12 +679,27 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   }
 
   if (message.type === "DAMLA_GET_POPUP_STATE") {
-    void handleGetPopupState().then(sendResponse);
+    void handleGetPopupState()
+      .then(sendResponse)
+      .catch(() =>
+        sendResponse({
+          mode: "unsupported",
+          bridgeConnected: false,
+          extensionId: chrome.runtime.id,
+        }),
+      );
     return true;
   }
 
   if (message.type === "DAMLA_SEND_TO_DAMLA") {
-    void handleSendToDamla(message.payload).then(sendResponse);
+    void handleSendToDamla(message.payload)
+      .then(sendResponse)
+      .catch(() =>
+        sendResponse({
+          ok: false,
+          message: "İndirme isteği gönderilirken beklenmeyen bir sorun oluştu.",
+        }),
+      );
     return true;
   }
 
@@ -563,6 +713,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     return false;
   }
   tabUrlCache.set(tabId, tabUrl);
+  const isTopFrame = (sender?.frameId ?? 0) === 0;
 
   if (message.type === "DAMLA_DRM_DETECTED") {
     void withTabLock(tabId, async () => {
@@ -583,17 +734,24 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     if (!meta) {
       return false;
     }
+    const frameUrl = isHttpUrl(sender?.url)
+      ? sender.url
+      : isHttpUrl(pageUrl)
+        ? pageUrl
+        : tabUrl;
     const inlineManifest = trimInlineManifestForStorage({
       content,
       kind: meta.kind,
-      base_url: isHttpUrl(baseUrl) ? baseUrl : isHttpUrl(pageUrl) ? pageUrl : tabUrl,
+      base_url: isHttpUrl(baseUrl) ? baseUrl : frameUrl,
     });
 
     void withTabLock(tabId, async () => {
       const state = await readTabState(tabId);
       state.tabUrl = tabUrl;
-      if (title) {
+      if (isTopFrame && title) {
         state.pageTitle = title;
+      } else if (!state.pageTitle && sender.tab.title) {
+        state.pageTitle = sender.tab.title;
       }
       if (meta.drm) {
         state.drmDetected = true;
@@ -602,6 +760,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         upsertStream(state, {
           url: blobUrl,
           kind: meta.kind,
+          manifestParsed: true,
           isMaster: meta.isMaster,
           drm: meta.drm,
           isAudioOnly: meta.isAudioOnly,
@@ -610,9 +769,10 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
           isLive: meta.isLive,
           baseUrl: inlineManifest.base_url,
           inlineManifest,
-          pageUrl: tabUrl,
-          title: title || state.pageTitle || sender.tab.title || "",
-          headers: [["Referer", tabUrl]],
+          pageUrl: frameUrl,
+          title: state.pageTitle || sender.tab.title || "",
+          headers: isHttpUrl(frameUrl) ? [["Referer", frameUrl]] : [],
+          headersAuthoritative: false,
         });
       }
       await writeTabState(tabId, state);
@@ -621,19 +781,36 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   }
 
   if (message.type === "DAMLA_MANIFEST_BODY" && message.payload) {
-    const { url, kind, content, title } = message.payload;
-    if (!isHttpUrl(url) || isAdOrTrackerUrl(url) || isSegmentOrNoiseUrl(url)) {
+    const { url, kind, content, pageUrl, title } = message.payload;
+    if (!isHttpUrl(url) || isAdOrTrackerUrl(url)) {
       return false;
     }
     const meta = parseManifestMetadata(content, kind);
     if (!meta) {
       return false;
     }
+    const capturedHeaders = lookupRecentUrlHeaders(tabId, url);
+    const baseUrl = computeManifestBaseUrl(url);
+    const inlineManifest = !meta.isLive
+      ? trimInlineManifestForStorage({
+          content,
+          kind: meta.kind,
+          base_url: baseUrl,
+        })
+      : null;
+    const frameUrl = isHttpUrl(sender?.url)
+      ? sender.url
+      : isHttpUrl(pageUrl)
+        ? pageUrl
+        : tabUrl;
+
     void withTabLock(tabId, async () => {
       const state = await readTabState(tabId);
       state.tabUrl = tabUrl;
-      if (title) {
+      if (isTopFrame && title) {
         state.pageTitle = title;
+      } else if (!state.pageTitle && sender.tab.title) {
+        state.pageTitle = sender.tab.title;
       }
       if (meta.drm) {
         state.drmDetected = true;
@@ -641,15 +818,19 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       upsertStream(state, {
         url,
         kind: meta.kind,
+        manifestParsed: true,
         isMaster: meta.isMaster,
         drm: meta.drm,
         isAudioOnly: meta.isAudioOnly,
         resolutionHeight: meta.resolutionHeight,
         durationSecs: meta.durationSecs,
         isLive: meta.isLive,
-        pageUrl: tabUrl,
-        title: title || state.pageTitle || sender.tab.title || "",
-        headers: [["Referer", tabUrl]],
+        baseUrl,
+        inlineManifest,
+        pageUrl: frameUrl,
+        title: state.pageTitle || sender.tab.title || "",
+        headers: capturedHeaders,
+        headersAuthoritative: capturedHeaders.length > 0,
       });
       await writeTabState(tabId, state);
     });
@@ -657,12 +838,19 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   }
 
   if (message.type === "DAMLA_VIDEO_METADATA" && message.payload) {
-    const { sources, width, height, durationSecs, title } = message.payload;
+    const { sources, width, height, durationSecs, pageUrl, title } = message.payload;
+    const frameUrl = isHttpUrl(sender?.url)
+      ? sender.url
+      : isHttpUrl(pageUrl)
+        ? pageUrl
+        : tabUrl;
     void withTabLock(tabId, async () => {
       const state = await readTabState(tabId);
       state.tabUrl = tabUrl;
-      if (title) {
+      if (isTopFrame && title) {
         state.pageTitle = title;
+      } else if (!state.pageTitle && sender.tab.title) {
+        state.pageTitle = sender.tab.title;
       }
       if (typeof height === "number" && height >= 144) {
         state.videoHint = {
@@ -675,15 +863,17 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         for (const src of sources) {
           const classified = classifyMediaCandidate({ url: src });
           if (classified) {
+            const capturedHeaders = lookupRecentUrlHeaders(tabId, src);
             upsertStream(state, {
               url: src,
               kind: classified.kind,
               isMaster: classified.isMasterHint,
               resolutionHeight: height || null,
               durationSecs: durationSecs ?? null,
-              pageUrl: tabUrl,
-              title: title || state.pageTitle || sender.tab.title || "",
-              headers: [["Referer", tabUrl]],
+              pageUrl: frameUrl,
+              title: state.pageTitle || sender.tab.title || "",
+              headers: capturedHeaders,
+              headersAuthoritative: capturedHeaders.length > 0,
             });
           }
         }

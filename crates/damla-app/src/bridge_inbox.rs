@@ -66,44 +66,42 @@ impl BridgeInboxConsumer {
         let mut report = BridgeDrainReport::default();
 
         loop {
-            let claimed = self.db.claim_pending_bridge_inbox_items().await?;
-            if claimed.is_empty() {
+            let Some(item) = self.db.claim_next_pending_bridge_inbox_item().await? else {
                 break;
-            }
+            };
 
-            for item in claimed {
-                let inbox_id = item.id.clone();
-                let request = item.into_enqueue_request();
+            let inbox_id = item.id.clone();
+            let request = item.into_enqueue_request();
 
-                match self.orchestrator.enqueue(request).await {
-                    Ok(job) => {
-                        self.db
-                            .mark_bridge_inbox_processed(inbox_id.clone(), job.id.clone())
-                            .await?;
-                        self.logger
-                            .info(
-                                Some(&job.id),
-                                format!("köprü isteği kuyruğa eklendi (inbox={inbox_id})"),
-                            )
-                            .await;
-                        report.enqueued_job_ids.push(job.id);
-                    }
-                    Err(err) => {
-                        let safe_err = sanitize_log_text(&err.to_string());
-                        self.logger
-                            .warn(
-                                None,
-                                format!(
-                                    "köprü isteği kuyruğa alınamadı (inbox={inbox_id}): {safe_err}"
-                                ),
-                            )
-                            .await;
-                        let _ = self
-                            .db
-                            .mark_bridge_inbox_failed(inbox_id.clone(), safe_err)
-                            .await;
-                        report.failed_inbox_ids.push(inbox_id);
-                    }
+            match self
+                .orchestrator
+                .enqueue_from_inbox(request, inbox_id.clone())
+                .await
+            {
+                Ok(job) => {
+                    self.logger
+                        .info(
+                            Some(&job.id),
+                            format!("köprü isteği kuyruğa eklendi (inbox={inbox_id})"),
+                        )
+                        .await;
+                    report.enqueued_job_ids.push(job.id);
+                }
+                Err(err) => {
+                    let safe_err = sanitize_log_text(&err.to_string());
+                    self.logger
+                        .warn(
+                            None,
+                            format!(
+                                "köprü isteği kuyruğa alınamadı (inbox={inbox_id}): {safe_err}"
+                            ),
+                        )
+                        .await;
+                    let _ = self
+                        .db
+                        .mark_bridge_inbox_failed(inbox_id.clone(), safe_err)
+                        .await;
+                    report.failed_inbox_ids.push(inbox_id);
                 }
             }
         }

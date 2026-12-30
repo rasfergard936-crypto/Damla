@@ -4,7 +4,8 @@ use std::path::{Path, PathBuf};
 
 use damla_shared::{
     EngineErrorClassification, MediaFormat, SpeedLimit, SubtitleMode, UserErrorCode, VideoQuality,
-    classify_engine_error, is_merging_status_line, parse_meta_line, parse_yt_dlp_progress_line,
+    classify_engine_error, is_merging_status_line, is_valid_http_header_name,
+    is_valid_http_header_value, parse_meta_line, parse_yt_dlp_progress_line,
 };
 use tokio::sync::{mpsc, watch};
 
@@ -133,10 +134,7 @@ pub fn build_yt_dlp_args(params: &Route2Params<'_>, impersonate_chrome: bool) ->
     for (name, value) in params.headers {
         let trimmed_name = name.trim();
         let trimmed_value = value.trim();
-        if !trimmed_name.is_empty()
-            && !trimmed_name.contains(['\r', '\n', '\0', ':'])
-            && !trimmed_value.contains(['\r', '\n', '\0'])
-        {
+        if is_valid_http_header_name(trimmed_name) && is_valid_http_header_value(trimmed_value) {
             args.push("--add-headers".to_owned());
             args.push(format!("{trimmed_name}:{trimmed_value}"));
         }

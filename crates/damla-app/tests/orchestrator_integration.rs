@@ -1559,3 +1559,178 @@ exit 0
         "Kapanış sırasında kuyruktaki 3. iş başlatılmamalı: {ytdlp_calls}"
     );
 }
+
+#[tokio::test]
+async fn route1_drm_under_best_quality_exiting_zero_is_rejected_as_drm_protected() {
+    let bin_tmp = tempfile::tempdir().expect("bin tmp");
+    let ytdlp_called = bin_tmp.path().join("ytdlp_called.log");
+
+    // Sahte N_m3u8DL-RE: CENC uyarısı basar, şifreli MP4 yazar ve exit 0 ile çıkar.
+    let nm3u8 = write_exec_script(
+        bin_tmp.path(),
+        "N_m3u8DL-RE",
+        r#"#!/bin/sh
+SAVE_DIR=""
+PREV=""
+for arg in "$@"; do
+  if [ "$PREV" = "--save-dir" ]; then SAVE_DIR="$arg"; fi
+  PREV="$arg"
+done
+echo "12:00:00.000 WARN : When CENC encryption is detected, binary merging is automatically enabled"
+mkdir -p "$SAVE_DIR"
+printf 'ENCRYPTED_MP4_DATA' > "$SAVE_DIR/media.mp4"
+exit 0
+"#,
+    );
+    let yt_dlp = write_exec_script(
+        bin_tmp.path(),
+        "yt-dlp",
+        &format!(
+            "#!/bin/sh\necho \"$*\" >> \"{}\"\nexit 0\n",
+            ytdlp_called.display()
+        ),
+    );
+    let ffprobe = default_valid_ffprobe_script(bin_tmp.path());
+    let ffmpeg = default_noop_ffmpeg_script(bin_tmp.path(), &bin_tmp.path().join("ff.log"));
+    let deno = write_exec_script(bin_tmp.path(), "deno", "#!/bin/sh\nexit 0\n");
+
+    let tool_paths = ToolPaths {
+        bin_dir: bin_tmp.path().to_path_buf(),
+        yt_dlp,
+        deno,
+        nm3u8dl: nm3u8,
+        ffmpeg,
+        ffprobe,
+    };
+
+    let (_tmp, paths, _db, orch) = setup_test_env(2 * 1024 * 1024 * 1024, tool_paths).await;
+    let job = orch
+        .enqueue(EnqueueRequest::simple(
+            "https://cdn.example.com/protected/stream.mpd",
+            MediaFormat::VideoMp4,
+            VideoQuality::Best,
+        ))
+        .await
+        .expect("enqueue");
+
+    let failed = wait_for_job_state(&orch, &job.id, Duration::from_secs(5), |j| {
+        j.status == DownloadStatus::Failed
+    })
+    .await;
+
+    assert_eq!(
+        failed.error_message.as_deref(),
+        Some(user_friendly_message(UserErrorCode::DrmProtected))
+    );
+    assert!(failed.output_path.is_none());
+    assert!(
+        !ytdlp_called.exists(),
+        "DRM hatasında yt-dlp fallback çalışmamalı"
+    );
+    assert_eq!(
+        fs::read_dir(&paths.default_download_dir)
+            .expect("read dl dir")
+            .count(),
+        0,
+        "Şifreli dosya indirme klasörüne teslim edilmemeli"
+    );
+}
+
+#[tokio::test]
+async fn retry_after_output_verification_failed_cleans_corrupt_out_file_and_succeeds() {
+    let bin_tmp = tempfile::tempdir().expect("bin tmp");
+    let attempt_file = bin_tmp.path().join("attempt.txt");
+    fs::write(&attempt_file, "0").expect("init attempt");
+
+    // 1. denemede bozuk çıktı yazar; 2. denemede `--no-overwrites` gibi mevcut dosya varsa hata verir,
+    // yoksa geçerli çıktı yazar.
+    let yt_dlp = write_exec_script(
+        bin_tmp.path(),
+        "yt-dlp",
+        &format!(
+            r#"#!/bin/sh
+N=$(cat "{attempt_file}")
+N=$((N + 1))
+printf '%s' "$N" > "{attempt_file}"
+FINAL_FILE=""
+OUT_TMPL=""
+PREV=""
+for arg in "$@"; do
+  if [ "$PREV" = "after_move:filepath" ]; then FINAL_FILE="$arg"; fi
+  if [ "$PREV" = "-o" ]; then OUT_TMPL="$arg"; fi
+  PREV="$arg"
+done
+OUT_DIR=$(dirname "$OUT_TMPL")
+mkdir -p "$OUT_DIR"
+OUT_PATH="$OUT_DIR/media.mp4"
+if [ -e "$OUT_PATH" ]; then
+  printf '%s\n' "$OUT_PATH" > "$FINAL_FILE"
+  exit 0
+fi
+if [ "$N" -eq 1 ]; then
+  printf 'CORRUPT_PAYLOAD' > "$OUT_PATH"
+else
+  printf 'VALID_PAYLOAD' > "$OUT_PATH"
+fi
+printf '%s\n' "$OUT_PATH" > "$FINAL_FILE"
+exit 0
+"#,
+            attempt_file = attempt_file.display()
+        ),
+    );
+    let ffprobe = write_exec_script(
+        bin_tmp.path(),
+        "ffprobe",
+        r#"#!/bin/sh
+FILE=""
+for arg in "$@"; do FILE="$arg"; done
+CONTENT=$(cat "$FILE" 2>/dev/null || true)
+if [ "$CONTENT" = "VALID_PAYLOAD" ]; then
+  printf '{"streams":[{"codec_type":"video","codec_name":"h264"},{"codec_type":"audio","codec_name":"aac"}],"format":{"format_name":"mp4","duration":"10.0"}}\n'
+  exit 0
+fi
+echo "Invalid data found when processing input" >&2
+exit 1
+"#,
+    );
+    let ffmpeg = write_exec_script(bin_tmp.path(), "ffmpeg", "#!/bin/sh\nexit 1\n");
+    let deno = write_exec_script(bin_tmp.path(), "deno", "#!/bin/sh\nexit 0\n");
+    let nm3u8 = write_exec_script(bin_tmp.path(), "N_m3u8DL-RE", "#!/bin/sh\nexit 0\n");
+
+    let tool_paths = ToolPaths {
+        bin_dir: bin_tmp.path().to_path_buf(),
+        yt_dlp,
+        deno,
+        nm3u8dl: nm3u8,
+        ffmpeg,
+        ffprobe,
+    };
+
+    let (_tmp, _paths, _db, orch) = setup_test_env(2 * 1024 * 1024 * 1024, tool_paths).await;
+    let job = orch
+        .enqueue(EnqueueRequest::simple(
+            "https://example.com/watch/corrupt-then-ok",
+            MediaFormat::VideoMp4,
+            VideoQuality::Best,
+        ))
+        .await
+        .expect("enqueue");
+
+    let failed = wait_for_job_state(&orch, &job.id, Duration::from_secs(5), |j| {
+        j.status == DownloadStatus::Failed
+    })
+    .await;
+    assert_eq!(
+        failed.error_message.as_deref(),
+        Some(user_friendly_message(
+            UserErrorCode::OutputVerificationFailed
+        ))
+    );
+
+    orch.retry_job(&job.id).await.expect("retry_job");
+    let done = wait_for_job_state(&orch, &job.id, Duration::from_secs(5), |j| {
+        j.status == DownloadStatus::Completed
+    })
+    .await;
+    assert!(done.output_path.is_some());
+}

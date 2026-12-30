@@ -114,6 +114,7 @@ pub async fn ensure_tools_ready(
         .await;
     if status.phase == crate::bootstrap::BootstrapPhase::Ready {
         let consumer = state.bridge_inbox.clone();
+        let orchestrator = state.orchestrator.clone();
         let logger = state.logger.clone();
         tauri::async_runtime::spawn(async move {
             if let Err(err) = consumer.drain_pending().await {
@@ -124,6 +125,7 @@ pub async fn ensure_tools_ready(
                     )
                     .await;
             }
+            orchestrator.pump_queue().await;
         });
     }
     Ok(status)
@@ -313,26 +315,29 @@ pub async fn reveal_downloaded_file(
             app_for_reveal.opener().reveal_item_in_dir(&target_owned)
         })
         .await;
-        return match reveal_res {
-            Ok(Ok(())) => Ok(()),
+        match reveal_res {
+            Ok(Ok(())) => return Ok(()),
             Ok(Err(err)) => {
                 state
                     .logger
-                    .error(Some(&job_id), format!("klasörde gösterilemedi: {err}"))
+                    .warn(
+                        Some(&job_id),
+                        format!("klasörde gösterilemedi, üst klasör açılacak: {err}"),
+                    )
                     .await;
-                Err("Dosya klasörü açılamadı.".to_owned())
             }
             Err(join_err) => {
                 state
                     .logger
-                    .error(
+                    .warn(
                         Some(&job_id),
-                        format!("klasörde gösterme görevi başarısız: {join_err}"),
+                        format!(
+                            "klasörde gösterme görevi başarısız, üst klasör açılacak: {join_err}"
+                        ),
                     )
                     .await;
-                Err("Dosya klasörü açılamadı.".to_owned())
             }
-        };
+        }
     }
 
     if let Some(parent) = target.parent()

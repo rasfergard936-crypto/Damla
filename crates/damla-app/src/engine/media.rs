@@ -468,6 +468,8 @@ pub fn build_ffmpeg_recovery_args(input: &Path, output: &Path) -> Vec<String> {
         "error".to_owned(),
         "-i".to_owned(),
         input.to_string_lossy().into_owned(),
+        "-vf".to_owned(),
+        "scale=trunc(iw/2)*2:trunc(ih/2)*2".to_owned(),
         "-c:v".to_owned(),
         "libx264".to_owned(),
         "-preset".to_owned(),

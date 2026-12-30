@@ -381,6 +381,10 @@ export function App() {
     [runRowAction],
   );
 
+  const handleCloseSettings = useCallback(() => {
+    setSettingsOpen(false);
+  }, []);
+
   const handleUpdateSettings = useCallback((patch: Partial<AppSettings>): Promise<void> => {
     const task = settingsSaveChainRef.current.catch(() => {}).then(async () => {
       const merged: AppSettings = { ...settingsRef.current, ...patch };
@@ -446,7 +450,7 @@ export function App() {
       <SettingsModal
         open={settingsOpen}
         settings={settings}
-        onClose={() => setSettingsOpen(false)}
+        onClose={handleCloseSettings}
         onUpdateSettings={handleUpdateSettings}
       />
     </div>

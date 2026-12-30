@@ -131,6 +131,7 @@ pub fn run() {
             }
 
             let startup_consumer = bridge_inbox.clone();
+            let startup_orchestrator = orchestrator.clone();
             let startup_logger = logger.clone();
             let tray_orchestrator = orchestrator.clone();
             let tray_processes = processes_for_setup.clone();
@@ -160,6 +161,8 @@ pub fn run() {
                             .error(None, format!("başlangıç köprü kutusu işlenemedi: {err}"))
                             .await;
                     }
+                    // Yeniden başlatma öncesi `Sırada` (`Queued`) kalmış işleri başlat.
+                    startup_orchestrator.pump_queue().await;
                 });
             }
 

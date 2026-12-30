@@ -10,6 +10,9 @@ use crate::tools::fs_atomic::atomic_rename_with_retry;
 
 const MAX_NUMERIC_SUFFIX: u32 = 9_999;
 const MAX_STEM_CHARS: usize = 140;
+/// Linux `NAME_MAX` (255 bayt) altında ` (9999).mp4` / ` ({uuid}).mp4` son eki için
+/// en az 75 bayt güvenli pay bırakır (CJK/Kiril/Arapça/emoji başlıklar için `ENAMETOOLONG` önler).
+const MAX_STEM_BYTES: usize = 180;
 
 const WINDOWS_RESERVED_NAMES: &[&str] = &[
     "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8",
@@ -79,7 +82,13 @@ pub fn sanitize_filename_stem(raw: &str, fallback: &str) -> String {
     }
 
     let trimmed = cleaned.trim_matches(|c: char| c == ' ' || c == '.');
-    let mut truncated: String = trimmed.chars().take(MAX_STEM_CHARS).collect();
+    let mut truncated = String::with_capacity(trimmed.len().min(MAX_STEM_BYTES));
+    for (char_count, ch) in trimmed.chars().enumerate() {
+        if char_count >= MAX_STEM_CHARS || truncated.len() + ch.len_utf8() > MAX_STEM_BYTES {
+            break;
+        }
+        truncated.push(ch);
+    }
     truncated = truncated
         .trim_matches(|c: char| c == ' ' || c == '.')
         .to_owned();
@@ -89,7 +98,8 @@ pub fn sanitize_filename_stem(raw: &str, fallback: &str) -> String {
     }
 
     let upper = truncated.to_ascii_uppercase();
-    if WINDOWS_RESERVED_NAMES.contains(&upper.as_str()) {
+    let base_token = upper.split('.').next().unwrap_or("");
+    if WINDOWS_RESERVED_NAMES.contains(&base_token) {
         return format!("_{truncated}");
     }
 
@@ -213,6 +223,8 @@ mod tests {
             "Konser Bölüm 1 2"
         );
         assert_eq!(sanitize_filename_stem("CON", "video"), "_CON");
+        assert_eq!(sanitize_filename_stem("CON.2026", "video"), "_CON.2026");
+        assert_eq!(sanitize_filename_stem("aux.1", "video"), "_aux.1");
         assert_eq!(
             sanitize_filename_stem("   ...   ", "Damla Video"),
             "Damla Video"
@@ -221,6 +233,16 @@ mod tests {
             sanitize_filename_stem("Türkçe Başlık — 2026", "video"),
             "Türkçe Başlık — 2026"
         );
+
+        // 100 karakterlik CJK başlığı (300 UTF-8 bayt) Linux 255 bayt sınırının altında kesilmeli.
+        let cjk_100 = "動画".repeat(50);
+        let safe_cjk = sanitize_filename_stem(&cjk_100, "video");
+        assert!(
+            safe_cjk.len() <= MAX_STEM_BYTES,
+            "CJK dosya gövdesi 180 baytı aşmamalı: {}",
+            safe_cjk.len()
+        );
+        assert!(!safe_cjk.is_empty());
     }
 
     #[test]

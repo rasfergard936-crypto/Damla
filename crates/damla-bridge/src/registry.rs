@@ -3,7 +3,10 @@
 use std::fs::{self, File};
 use std::io::{self, Write};
 use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
+
+static TEMP_FILE_SEQ: AtomicU64 = AtomicU64::new(0);
 
 use damla_shared::{NATIVE_HOST_DESCRIPTION, NATIVE_HOST_NAME};
 use serde::{Deserialize, Serialize};
@@ -319,23 +322,25 @@ pub fn write_file_atomic(target: &Path, bytes: &[u8]) -> io::Result<()> {
     }
 
     let tmp_path = temp_path_for(target);
-    {
+    let write_res = (|| -> io::Result<()> {
         let mut file = File::create(&tmp_path)?;
         file.write_all(bytes)?;
         file.sync_all()?;
-    }
+        drop(file);
+        atomic_rename_with_retry(&tmp_path, target)
+    })();
 
-    if let Err(err) = atomic_rename_with_retry(&tmp_path, target) {
+    if write_res.is_err() {
         let _ = fs::remove_file(&tmp_path);
-        return Err(err);
     }
 
-    Ok(())
+    write_res
 }
 
 fn temp_path_for(target: &Path) -> PathBuf {
+    let seq = TEMP_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
     let mut os = target.as_os_str().to_os_string();
-    os.push(format!(".{}.tmp", std::process::id()));
+    os.push(format!(".{}.{}.tmp", std::process::id(), seq));
     PathBuf::from(os)
 }
 

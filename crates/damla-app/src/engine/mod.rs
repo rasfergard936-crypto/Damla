@@ -249,6 +249,24 @@ impl DownloadOrchestrator {
 
     /// Yeni bir indirmeyi doğrular, SQLite kuyruğuna (`Sırada`) ekler ve kuyruk pompasını tetikler.
     pub async fn enqueue(&self, request: EnqueueRequest) -> Result<DownloadJob, OrchestratorError> {
+        self.enqueue_internal(request, None).await
+    }
+
+    /// `bridge_inbox` satırını tek SQLite transaction'ı içinde atomik olarak `downloads` kuyruğuna
+    /// geçirip `bridge_inbox.status = 'processed'` işaretler (çökme anında çifte işi önler).
+    pub async fn enqueue_from_inbox(
+        &self,
+        request: EnqueueRequest,
+        inbox_id: String,
+    ) -> Result<DownloadJob, OrchestratorError> {
+        self.enqueue_internal(request, Some(inbox_id)).await
+    }
+
+    async fn enqueue_internal(
+        &self,
+        request: EnqueueRequest,
+        inbox_id: Option<String>,
+    ) -> Result<DownloadJob, OrchestratorError> {
         let _route = select_route(&request.url, request.inline_manifest.as_ref())
             .map_err(|code| OrchestratorError::UserMessage(user_friendly_message(code)))?;
 
@@ -308,15 +326,37 @@ impl DownloadOrchestrator {
             manifest_rel_path,
         };
 
-        self.db
-            .insert_job_with_context(job.clone(), context)
-            .await?;
+        if let Some(inbox_id) = inbox_id {
+            self.db
+                .insert_job_with_context_for_inbox(job.clone(), context, inbox_id)
+                .await?;
+        } else {
+            self.db
+                .insert_job_with_context(job.clone(), context)
+                .await?;
+        }
         self.emit(OrchestratorEvent::JobUpdated(job.clone()));
 
         self.pump_queue().await;
 
         let fresh = self.db.get_job(job_id).await?.unwrap_or(job);
         Ok(fresh)
+    }
+
+    async fn signal_and_await_running_worker(&self, job_id: &str, sig: JobControlSignal) {
+        loop {
+            let done_waiter = {
+                let guard = self.queue_state.lock().unwrap_or_else(|e| e.into_inner());
+                guard.running.get(job_id).map(|handle| {
+                    let _ = handle.control_tx.send(sig);
+                    handle.done_rx.clone()
+                })
+            };
+            let Some(mut rx) = done_waiter else {
+                break;
+            };
+            let _ = rx.wait_for(|&done| done).await;
+        }
     }
 
     /// İşi duraklatır: alt süreç grubunu temiz sonlandırır, `work_dir` klasörünü KORUR,
@@ -338,19 +378,20 @@ impl DownloadOrchestrator {
             )));
         }
 
-        let mut done_waiter = {
-            let guard = self.queue_state.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(handle) = guard.running.get(job_id) {
-                let _ = handle.control_tx.send(JobControlSignal::Pause);
-                Some(handle.done_rx.clone())
-            } else {
-                None
-            }
-        };
+        // `Queued` işin `pump_queue` tarafından bu arada başlatılmasını engellemek için
+        // önce atomik durum geçişi yap, ardından olası çalışan işçiyi tamamen durdur.
+        let _ = self
+            .db
+            .transition_job_status_if(
+                job_id.to_owned(),
+                DownloadStatus::Queued,
+                DownloadStatus::Paused,
+                None,
+            )
+            .await?;
 
-        if let Some(rx) = done_waiter.as_mut() {
-            let _ = rx.wait_for(|&done| done).await;
-        }
+        self.signal_and_await_running_worker(job_id, JobControlSignal::Pause)
+            .await;
 
         // İşçi durdurma sırasında zaten başarıyla `Completed` olduysa tamamlanmış kaydı bozma!
         let latest = self
@@ -429,19 +470,19 @@ impl DownloadOrchestrator {
             ));
         }
 
-        let mut done_waiter = {
-            let guard = self.queue_state.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(handle) = guard.running.get(job_id) {
-                let _ = handle.control_tx.send(JobControlSignal::Cancel);
-                Some(handle.done_rx.clone())
-            } else {
-                None
-            }
-        };
+        let cancel_msg = user_friendly_message(UserErrorCode::Cancelled).to_owned();
+        let _ = self
+            .db
+            .transition_job_status_if(
+                job_id.to_owned(),
+                DownloadStatus::Queued,
+                DownloadStatus::Failed,
+                Some(cancel_msg.clone()),
+            )
+            .await?;
 
-        if let Some(rx) = done_waiter.as_mut() {
-            let _ = rx.wait_for(|&done| done).await;
-        }
+        self.signal_and_await_running_worker(job_id, JobControlSignal::Cancel)
+            .await;
 
         // İşçi iptal sinyali işlenirken zaten başarıyla `Completed` olduysa kaydı ezme!
         let latest = self
@@ -458,7 +499,6 @@ impl DownloadOrchestrator {
         let work_dir = PathBuf::from(&existing.work_dir);
         remove_dir_if_exists(&work_dir).await;
 
-        let cancel_msg = user_friendly_message(UserErrorCode::Cancelled).to_owned();
         self.db
             .update_job_status(
                 job_id.to_owned(),
@@ -479,8 +519,8 @@ impl DownloadOrchestrator {
     }
 
     /// Başarısız veya iptal edilmiş bir işi yeniden dener.
-    /// Eğer `work_dir` diskte mevcut değilse kayıtlı yüzde ve indirilen bayt değeri
-    /// kesin olarak `0`'a sıfırlanır.
+    /// Eğer `work_dir` diskte mevcut değilse veya devam edilebilir `out`/`tmp` kalıntısı yoksa
+    /// kayıtlı yüzde ve indirilen bayt değeri kesin olarak `0`'a sıfırlanır.
     pub async fn retry_job(&self, job_id: &str) -> Result<DownloadJob, OrchestratorError> {
         let existing = self
             .db
@@ -495,10 +535,10 @@ impl DownloadOrchestrator {
             )));
         }
 
-        let work_dir_exists = tokio::fs::try_exists(Path::new(&existing.work_dir))
-            .await
-            .unwrap_or(false);
-        let reset_progress = !work_dir_exists;
+        let work_dir_path = Path::new(&existing.work_dir);
+        let has_resumable_artifacts = has_any_file_in_dir(&work_dir_path.join("out")).await
+            || has_any_file_in_dir(&work_dir_path.join("tmp")).await;
+        let reset_progress = !has_resumable_artifacts;
 
         self.db
             .prepare_job_for_retry(job_id.to_owned(), reset_progress)
@@ -523,18 +563,19 @@ impl DownloadOrchestrator {
             return Ok(false);
         };
 
-        let mut done_waiter = {
-            let guard = self.queue_state.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(handle) = guard.running.get(job_id) {
-                let _ = handle.control_tx.send(JobControlSignal::Cancel);
-                Some(handle.done_rx.clone())
-            } else {
-                None
-            }
-        };
-        if let Some(rx) = done_waiter.as_mut() {
-            let _ = rx.wait_for(|&done| done).await;
-        }
+        let cancel_msg = user_friendly_message(UserErrorCode::Cancelled).to_owned();
+        let _ = self
+            .db
+            .transition_job_status_if(
+                job_id.to_owned(),
+                DownloadStatus::Queued,
+                DownloadStatus::Failed,
+                Some(cancel_msg),
+            )
+            .await?;
+
+        self.signal_and_await_running_worker(job_id, JobControlSignal::Cancel)
+            .await;
 
         remove_dir_if_exists(Path::new(&existing.work_dir)).await;
         let deleted = self.db.delete_job(job_id.to_owned()).await?;
@@ -982,6 +1023,15 @@ impl DownloadOrchestrator {
                         format!("çıktı doğrulama/dönüştürme başarısız: {err}"),
                     )
                     .await;
+                // Bozuk ara çıktıları temizle ki `Tekrar Dene` (`--no-overwrites` / `find_primary_output_file`)
+                // aynı bozuk dosyaya takılı kalmasın (varsa `input.<ext>` yerel manifesti korunur).
+                remove_dir_if_exists(&work_dir.join("out")).await;
+                remove_dir_if_exists(&work_dir.join("tmp")).await;
+                remove_dir_if_exists(&work_dir.join("post")).await;
+                let _ = tokio::fs::remove_file(
+                    work_dir.join(crate::engine::route2_ytdlp::FINAL_PATH_FILENAME),
+                )
+                .await;
                 self.fail_job(job_id, UserErrorCode::OutputVerificationFailed)
                     .await;
                 return;
@@ -1236,4 +1286,11 @@ async fn remove_dir_if_exists(dir: &Path) {
     if tokio::fs::try_exists(dir).await.unwrap_or(false) {
         let _ = tokio::fs::remove_dir_all(dir).await;
     }
+}
+
+async fn has_any_file_in_dir(dir: &Path) -> bool {
+    let Ok(mut rd) = tokio::fs::read_dir(dir).await else {
+        return false;
+    };
+    matches!(rd.next_entry().await, Ok(Some(_)))
 }

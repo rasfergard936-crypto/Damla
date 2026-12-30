@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use damla_shared::{
     EngineErrorClassification, MediaFormat, ParsedProgress, SpeedLimit, SubtitleMode,
     UserErrorCode, VideoQuality, classify_engine_error, is_merging_status_line,
-    parse_nm3u8dl_progress_line,
+    is_valid_http_header_name, is_valid_http_header_value, parse_nm3u8dl_progress_line,
 };
 use serde::Deserialize;
 use tokio::sync::{mpsc, watch};
@@ -114,6 +114,7 @@ struct RawMetaEntry {
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "PascalCase")]
 struct RawPlaylist {
+    media_init: Option<RawMediaSegment>,
     #[serde(default)]
     media_parts: Vec<RawMediaPart>,
 }
@@ -149,6 +150,15 @@ pub fn parse_nm3u8dl_meta_json(raw: &str) -> Result<StreamManifestAnalysis, serd
 
     for entry in entries {
         if let Some(playlist) = &entry.playlist {
+            if let Some(method) = playlist
+                .media_init
+                .as_ref()
+                .and_then(|init| init.encrypt_info.as_ref())
+                .and_then(|info| info.method.as_deref())
+                && is_drm_encryption_method(method)
+            {
+                has_drm_encryption = true;
+            }
             for part in &playlist.media_parts {
                 for seg in &part.media_segments {
                     if let Some(method) = seg
@@ -331,10 +341,7 @@ fn build_common_args(params: &Route1Params<'_>) -> Vec<String> {
     for (name, value) in params.headers {
         let trimmed_name = name.trim();
         let trimmed_value = value.trim();
-        if !trimmed_name.is_empty()
-            && !trimmed_name.contains(['\r', '\n', '\0', ':'])
-            && !trimmed_value.contains(['\r', '\n', '\0'])
-        {
+        if is_valid_http_header_name(trimmed_name) && is_valid_http_header_value(trimmed_value) {
             args.push("-H".to_owned());
             args.push(format!("{trimmed_name}: {trimmed_value}"));
         }
@@ -358,6 +365,28 @@ pub async fn execute_route1(
             classification: classify_engine_error(&err.to_string()),
             details: format!("tmp dizini oluşturulamadı: {err}"),
         };
+    }
+
+    // Yerel bir manifest dosyası (blob/inline) verilmişse, indirme başlatmadan önce
+    // DRM şifreleme etiketlerini doğrudan kontrol et.
+    if !params.input.starts_with("http://")
+        && !params.input.starts_with("https://")
+        && let Ok(manifest_text) = tokio::fs::read_to_string(params.input).await
+        && manifest_text_contains_drm(&manifest_text)
+    {
+        let details =
+            "Yerel akış manifestinde DRM/CENC/SAMPLE-AES koruması tespit edildi".to_owned();
+        logger.error(Some(params.job_id), &details).await;
+        return Route1Outcome::Failed {
+            classification: drm_classification(),
+            details,
+        };
+    }
+
+    // Önceki yarım kalmış birleştirme (Merging anında Duraklat veya bozuk çıktı) kalıntılarının
+    // yeni çıktı seçimini bozmaması için `out_dir` sıfırlanır (`tmp_dir` segmentleri korunur).
+    if tokio::fs::try_exists(&out_dir).await.unwrap_or(false) {
+        let _ = tokio::fs::remove_dir_all(&out_dir).await;
     }
     if let Err(err) = tokio::fs::create_dir_all(&out_dir).await {
         return Route1Outcome::Failed {
@@ -476,6 +505,23 @@ pub async fn execute_route1(
     let dl_args = build_download_args(params, resolution_choice, mp3_strategy);
     let live_tx_ref = live_tx.clone();
     let mut saw_drm_in_output = false;
+
+    // DRM tespit edildiğinde şifreli segmentleri boşa indirmeden alt süreci anında durdurmak için
+    // harici kontrol sinyalini yerel bir `watch` kanalıyla birleştir.
+    let (local_ctrl_tx, mut local_ctrl_rx) = watch::channel(*control_rx.borrow());
+    let mut ext_ctrl_rx = control_rx.clone();
+    let forward_tx = local_ctrl_tx.clone();
+    let ctrl_forward_task = tokio::spawn(async move {
+        while ext_ctrl_rx.changed().await.is_ok() {
+            let sig = *ext_ctrl_rx.borrow();
+            let _ = forward_tx.send(sig);
+            if sig != JobControlSignal::Running {
+                break;
+            }
+        }
+    });
+
+    let drm_abort_tx = local_ctrl_tx.clone();
     let dl_run = run_streaming_command(
         processes,
         StreamCommandSpec {
@@ -487,10 +533,12 @@ pub async fn execute_route1(
             job_id: params.job_id,
         },
         logger,
-        control_rx,
+        &mut local_ctrl_rx,
         |line| {
-            if classify_engine_error(&line.text).is_drm {
+            if is_nm3u8dl_drm_log_line(&line.text) {
                 saw_drm_in_output = true;
+                let _ = drm_abort_tx.send(JobControlSignal::Cancel);
+                return;
             }
             if is_merging_status_line(&line.text) {
                 let _ = live_tx_ref.send(RouteLiveEvent::Merging);
@@ -501,19 +549,40 @@ pub async fn execute_route1(
         },
     )
     .await;
+    ctrl_forward_task.abort();
 
     match dl_run {
-        Ok(StreamRunOutcome::Interrupted(sig)) => return Route1Outcome::Interrupted(sig),
+        Ok(StreamRunOutcome::Interrupted(sig)) => {
+            if saw_drm_in_output && *control_rx.borrow() == JobControlSignal::Running {
+                let _ = tokio::fs::remove_dir_all(&out_dir).await;
+                let details =
+                    "N_m3u8DL-RE çıktısında DRM/CENC/SAMPLE_AES şifrelemesi tespit edilip indirme durduruldu"
+                        .to_owned();
+                logger.error(Some(params.job_id), &details).await;
+                return Route1Outcome::Failed {
+                    classification: drm_classification(),
+                    details,
+                };
+            }
+            return Route1Outcome::Interrupted(sig);
+        }
         Ok(StreamRunOutcome::Exited {
             status,
             combined_tail,
         }) => {
+            if saw_drm_in_output {
+                let _ = tokio::fs::remove_dir_all(&out_dir).await;
+                let details = format!(
+                    "N_m3u8DL-RE DRM/CENC korumalı içerik algıladı ({status}): {combined_tail}"
+                );
+                logger.error(Some(params.job_id), &details).await;
+                return Route1Outcome::Failed {
+                    classification: drm_classification(),
+                    details,
+                };
+            }
             if !status.success() {
-                let mut classification = classify_engine_error(&combined_tail);
-                if saw_drm_in_output {
-                    classification.code = UserErrorCode::DrmProtected;
-                    classification.is_drm = true;
-                }
+                let classification = classify_engine_error(&combined_tail);
                 logger
                     .error(
                         Some(params.job_id),
@@ -568,7 +637,12 @@ pub async fn execute_route1(
 async fn read_meta_json_from_work_dir(work_dir: &Path) -> Option<String> {
     let candidates = [
         work_dir.join("tmp").join("media").join("meta.json"),
+        work_dir
+            .join("tmp")
+            .join("media")
+            .join("meta_selected.json"),
         work_dir.join("meta.json"),
+        work_dir.join("meta_selected.json"),
         work_dir.join("out").join("meta.json"),
     ];
     for candidate in candidates {
@@ -577,6 +651,58 @@ async fn read_meta_json_from_work_dir(work_dir: &Path) -> Option<String> {
         }
     }
     None
+}
+
+fn drm_classification() -> EngineErrorClassification {
+    EngineErrorClassification {
+        code: UserErrorCode::DrmProtected,
+        is_drm: true,
+        is_waf_or_403: false,
+        is_network: false,
+    }
+}
+
+/// `N_m3u8DL-RE` konsol satırında gerçek DRM/CENC/SAMPLE_AES çıktısını tespit eder;
+/// URL veya dosya yolu içeren satırlarda yanlış pozitif vermemek için bunları hariç tutar.
+pub fn is_nm3u8dl_drm_log_line(line: &str) -> bool {
+    let lower = line.to_ascii_lowercase();
+    if lower.contains("loading url:") || lower.contains("save path:") {
+        return false;
+    }
+    [
+        "*cenc",
+        "cenc encryption",
+        "method: cenc",
+        "sample_aes",
+        "sample-aes",
+        "mp4decrypt",
+        "shaka-packager",
+        "decryption key",
+        "key is required",
+        "widevine",
+        "playready",
+        "fairplay",
+        "content protection",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
+}
+
+/// Yerel HLS/DASH manifest metninde doğrudan DRM/CENC/SAMPLE-AES göstergelerini tespit eder.
+pub fn manifest_text_contains_drm(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    [
+        "method=sample-aes",
+        "edef8ba9-79d6-4ace-a3c8-27dcd51d21ed",
+        "9a04f079-9840-4286-ab92-e65be0885f95",
+        "com.apple.streamingkeydelivery",
+        "cenc:pssh",
+        "mspr:pro",
+        "cenc:default_kid",
+        "urn:mpeg:dash:mp4protection:2011",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
 }
 
 pub async fn find_primary_output_file(out_dir: &Path, format: MediaFormat) -> Option<PathBuf> {
@@ -819,5 +945,27 @@ mod tests {
             build_download_args(&mp3_params, None, Some(Mp3StreamStrategy::MuxedAutoSelect));
         assert!(mux_args.contains(&"--auto-select".to_owned()));
         assert!(!mux_args.contains(&"-dv".to_owned()));
+
+        // DRM satır ve yerel manifest tespiti (URL yanlış pozitif koruması dahil)
+        assert!(is_nm3u8dl_drm_log_line(
+            "WARN : When CENC encryption is detected, binary merging is automatically enabled"
+        ));
+        assert!(is_nm3u8dl_drm_log_line(
+            "16:00:00.000 INFO : Vid*CENC 1920x1080 | 5000 Kbps"
+        ));
+        assert!(!is_nm3u8dl_drm_log_line(
+            "16:00:00.000 INFO : Loading URL: https://example.com/no-drm-test/master.m3u8"
+        ));
+        assert!(manifest_text_contains_drm(
+            "#EXTM3U\n#EXT-X-KEY:METHOD=SAMPLE-AES,URI=\"skd://x\"\n"
+        ));
+        assert!(!manifest_text_contains_drm(
+            "#EXTM3U\n#EXT-X-KEY:METHOD=AES-128,URI=\"https://cdn/k.bin\"\n"
+        ));
+
+        // MediaInit EncryptInfo CENC tespiti
+        let init_drm_json = r#"[{"Resolution":"1920x1080","Playlist":{"MediaInit":{"EncryptInfo":{"Method":"CENC"}}}}]"#;
+        let init_analysis = parse_nm3u8dl_meta_json(init_drm_json).expect("init drm parse");
+        assert!(init_analysis.has_drm_encryption);
     }
 }

@@ -179,10 +179,7 @@ impl BridgeDownloadPayload {
 
         for (name, value) in &self.headers {
             let trimmed_name = name.trim();
-            if trimmed_name.is_empty()
-                || trimmed_name.contains(['\r', '\n', ':', '\0'])
-                || value.contains(['\r', '\n', '\0'])
-            {
+            if !is_valid_http_header_name(trimmed_name) || !is_valid_http_header_value(value) {
                 return Err(BridgeValidationError::InvalidHeader);
             }
         }
@@ -405,20 +402,109 @@ fn clean_optional(value: Option<String>) -> Option<String> {
     value.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty())
 }
 
+/// RFC 9110 §5.6.2 HTTP başlık adı doğrulaması.
+/// `-` ve `@` öneklerini (CLI bayrak / `.NET System.CommandLine` response-file enjeksiyonu)
+/// ve kontrol/boşluk/iki nokta karakterlerini kesin olarak reddeder.
+pub fn is_valid_http_header_name(name: &str) -> bool {
+    !name.is_empty()
+        && !name.starts_with('-')
+        && name.bytes().all(|b| {
+            b.is_ascii_alphanumeric()
+                || matches!(
+                    b,
+                    b'!' | b'#'
+                        | b'$'
+                        | b'%'
+                        | b'&'
+                        | b'\''
+                        | b'*'
+                        | b'+'
+                        | b'-'
+                        | b'.'
+                        | b'^'
+                        | b'_'
+                        | b'`'
+                        | b'|'
+                        | b'~'
+                )
+        })
+}
+
+/// HTTP başlık değerinde CR/LF/NUL ve yatay sekme dışındaki tüm kontrol karakterlerini reddeder.
+pub fn is_valid_http_header_value(value: &str) -> bool {
+    !value.bytes().any(|b| (b < 0x20 && b != b'\t') || b == 0x7f)
+}
+
 fn is_http_or_https_url(raw: &str) -> bool {
     if raw.chars().any(|c| c.is_whitespace() || c.is_control()) {
         return false;
     }
-    let lower = raw.to_ascii_lowercase();
-    let rest = if let Some(r) = lower.strip_prefix("https://") {
-        r
-    } else if let Some(r) = lower.strip_prefix("http://") {
-        r
+    let rest = if let Some(r) = raw.get(..8).filter(|p| p.eq_ignore_ascii_case("https://")) {
+        let _ = r;
+        &raw[8..]
+    } else if let Some(r) = raw.get(..7).filter(|p| p.eq_ignore_ascii_case("http://")) {
+        let _ = r;
+        &raw[7..]
     } else {
         return false;
     };
-    let host = rest.split(['/', '?', '#']).next().unwrap_or("");
-    !host.is_empty()
+
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.is_empty() {
+        return false;
+    }
+    // `userinfo@host[:port]` içinden yalnızca `host[:port]` kısmını ayır
+    let host_port = match authority.rsplit_once('@') {
+        Some((_, hp)) => hp,
+        None => authority,
+    };
+    if host_port.is_empty() {
+        return false;
+    }
+
+    if let Some(after_open) = host_port.strip_prefix('[') {
+        let Some((ipv6_host, tail)) = after_open.split_once(']') else {
+            return false;
+        };
+        if ipv6_host.is_empty()
+            || !ipv6_host
+                .bytes()
+                .all(|b| b.is_ascii_hexdigit() || b == b':' || b == b'.')
+        {
+            return false;
+        }
+        return validate_optional_port(tail);
+    }
+
+    let (host, port_tail) = match host_port.split_once(':') {
+        Some((h, p)) => (h, Some(p)),
+        None => (host_port, None),
+    };
+    if host.is_empty()
+        || host.contains([':', '@', '[', ']', '\\'])
+        || host.starts_with('.')
+        || host.ends_with("..")
+    {
+        return false;
+    }
+    match port_tail {
+        None => true,
+        Some(p) => {
+            !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()) && p.parse::<u16>().is_ok()
+        }
+    }
+}
+
+fn validate_optional_port(tail: &str) -> bool {
+    if tail.is_empty() {
+        return true;
+    }
+    match tail.strip_prefix(':') {
+        Some(p) if !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()) => {
+            p.parse::<u16>().is_ok()
+        }
+        _ => false,
+    }
 }
 
 fn is_blob_url(raw: &str) -> bool {
@@ -511,6 +597,43 @@ mod tests {
         assert_eq!(
             bad_header.validate(),
             Err(BridgeValidationError::InvalidHeader)
+        );
+
+        // CLI bayrak / @responsefile başlık enjeksiyonu reddedilmeli
+        for evil_name in ["--version", "-H", "@/etc/hostname", "Bad Name", "X:Y"] {
+            let mut p = BridgeDownloadPayload::simple("https://cdn.example.com/v.mp4");
+            p.headers = vec![(evil_name.to_owned(), "1".to_owned())];
+            assert_eq!(
+                p.validate(),
+                Err(BridgeValidationError::InvalidHeader),
+                "güvensiz başlık reddedilmeli: {evil_name}"
+            );
+        }
+
+        // Geçerli özel X-* başlığı kabul edilmeli
+        let mut custom_hdr = BridgeDownloadPayload::simple("https://cdn.example.com/v.mp4");
+        custom_hdr.headers = vec![("X-Auth-Token".to_owned(), "tok_123".to_owned())];
+        assert!(custom_hdr.validate().is_ok());
+
+        // Boş host / geçersiz port URL'leri reddedilmeli
+        for bad_http in [
+            "https://:80/v.mp4",
+            "https://@/v.mp4",
+            "https://user:pass@/v.mp4",
+            "https://example.com:99999/v.mp4",
+            "https://[::1/v.mp4",
+        ] {
+            let p = BridgeDownloadPayload::simple(bad_http);
+            assert_eq!(
+                p.validate(),
+                Err(BridgeValidationError::InvalidUrl),
+                "bozuk yetki bölümü reddedilmeli: {bad_http}"
+            );
+        }
+        assert!(
+            BridgeDownloadPayload::simple("https://[::1]:8443/v.mp4")
+                .validate()
+                .is_ok()
         );
 
         let mut empty_manifest = BridgeDownloadPayload::simple("blob:https://example.com/1");

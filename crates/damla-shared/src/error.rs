@@ -308,60 +308,70 @@ pub fn sanitize_command_for_log(program: &str, args: &[String]) -> String {
     out.join(" ")
 }
 
-/// `app.log` satırlarında geçebilecek hassas başlık değerlerini maskeler.
+/// `app.log` satırlarında geçebilecek hassas başlık değerlerini ve URL kimlik bilgilerini maskeler.
 pub fn sanitize_log_text(input: &str) -> String {
     let mut lines = Vec::new();
     for line in input.lines() {
-        let lower = line.to_ascii_lowercase();
-        let has_sensitive = SENSITIVE_HEADER_NAMES.iter().any(|h| {
-            let pattern = format!("{h}:");
-            lower.contains(&pattern)
-        });
-        if has_sensitive {
-            lines.push(mask_inline_sensitive_headers(line));
-        } else {
-            lines.push(mask_url_credentials(line));
-        }
+        let masked_headers = mask_inline_sensitive_headers(line);
+        lines.push(mask_url_credentials(&masked_headers));
     }
     lines.join("\n")
 }
 
 fn mask_inline_sensitive_headers(line: &str) -> String {
     let lower = line.to_ascii_lowercase();
+    let mut earliest: Option<(usize, usize)> = None;
+
     for header in SENSITIVE_HEADER_NAMES {
         let needle = format!("{header}:");
         let mut search_from = 0;
         while let Some(rel_pos) = lower[search_from..].find(&needle) {
             let pos = search_from + rel_pos;
-            let after = &line[pos + needle.len()..];
+            let end = pos + needle.len();
+            let after = &line[end..];
             if after.trim_start().starts_with("[MASKED]") {
-                search_from = pos + needle.len();
+                search_from = end;
                 continue;
             }
-            let prefix = &line[..pos + needle.len()];
-            return format!("{prefix} [MASKED]");
+            if earliest.is_none_or(|(best_pos, _)| pos < best_pos) {
+                earliest = Some((pos, end));
+            }
+            break;
         }
+    }
+
+    if let Some((_, end)) = earliest {
+        let prefix = &line[..end];
+        return format!("{prefix} [MASKED]");
     }
     line.to_owned()
 }
 
 fn mask_url_credentials(text: &str) -> String {
-    // `https://user:pass@host/...` -> `https://[MASKED]@host/...`
-    if let Some(scheme_idx) = text.find("://") {
-        let after_scheme = &text[scheme_idx + 3..];
+    // `https://user:pass@host/...` -> `https://[MASKED]@host/...` (satırdaki tüm URL'ler için)
+    let mut out = String::with_capacity(text.len());
+    let mut cursor = 0;
+
+    while let Some(rel_scheme) = text[cursor..].find("://") {
+        let scheme_end = cursor + rel_scheme + 3;
+        let after_scheme = &text[scheme_end..];
         let authority_end = after_scheme
-            .find(['/', '?', '#', ' '])
+            .find(['/', '?', '#', ' ', '\t', '"', '\'', ')', ']'])
             .unwrap_or(after_scheme.len());
         let authority = &after_scheme[..authority_end];
+
         if let Some(at_idx) = authority.rfind('@') {
-            let mut masked = String::with_capacity(text.len());
-            masked.push_str(&text[..scheme_idx + 3]);
-            masked.push_str("[MASKED]@");
-            masked.push_str(&after_scheme[at_idx + 1..]);
-            return masked;
+            out.push_str(&text[cursor..scheme_end]);
+            out.push_str("[MASKED]@");
+            cursor = scheme_end + at_idx + 1;
+        } else {
+            out.push_str(&text[cursor..scheme_end + authority_end]);
+            cursor = scheme_end + authority_end;
         }
     }
-    text.to_owned()
+
+    out.push_str(&text[cursor..]);
+    out
 }
 
 #[cfg(test)]
@@ -475,5 +485,25 @@ mod tests {
         let text = sanitize_log_text("DEBUG Cookie: secret=abc\nINFO ok");
         assert!(!text.contains("secret=abc"));
         assert!(text.contains("Cookie: [MASKED]"));
+
+        // Çoklu hassas başlık (Authorization, Cookie'den önce): en baştaki maskelenmeli
+        let multi_hdr = sanitize_log_text("Authorization: Bearer topsecret; Cookie: sid=abc");
+        assert!(!multi_hdr.contains("topsecret"));
+        assert!(!multi_hdr.contains("sid=abc"));
+        assert!(multi_hdr.contains("Authorization: [MASKED]"));
+
+        // Aynı satırda hem URL kimlik bilgisi hem hassas başlık
+        let url_and_hdr =
+            sanitize_log_text("GET https://alice:pw123@cdn.example.com/a.m3u8 Cookie: sid=abc");
+        assert!(!url_and_hdr.contains("pw123"));
+        assert!(!url_and_hdr.contains("sid=abc"));
+        assert!(url_and_hdr.contains("https://[MASKED]@cdn.example.com/a.m3u8"));
+
+        // İkinci URL içindeki şifre de maskelenmeli
+        let two_urls = sanitize_log_text(
+            "Redirect from https://example.com/watch to https://bob:s3cr3t@cdn.example.com/v.mp4",
+        );
+        assert!(!two_urls.contains("s3cr3t"));
+        assert!(two_urls.contains("https://[MASKED]@cdn.example.com/v.mp4"));
     }
 }

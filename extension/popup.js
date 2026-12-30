@@ -83,6 +83,11 @@
 
         if (response.duplicate) {
           buttonEl.disabled = true;
+          setFeedback(response.message || "İstek zaten gönderiliyor.", false);
+          window.setTimeout(() => {
+            buttonEl.disabled = false;
+            buttonEl.textContent = idleLabel;
+          }, 1500);
           return;
         }
 

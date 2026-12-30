@@ -11,8 +11,9 @@ pub use bridge::{
     BRIDGE_ERR_MESSAGE_TOO_LARGE, BRIDGE_ERR_RESPONSE_TOO_LARGE, BRIDGE_WAKEUP_ARG,
     BridgeDownloadPayload, BridgeInboxItem, BridgeInboxStatus, BridgeRequest, BridgeResponse,
     BridgeValidationError, MAX_CLIENT_MESSAGE_BYTES, MAX_HOST_RESPONSE_BYTES,
-    NATIVE_HOST_DESCRIPTION, NATIVE_HOST_NAME, resolve_data_dir_for_unix,
-    resolve_data_dir_for_windows, resolve_default_data_dir, resolve_default_db_path,
+    NATIVE_HOST_DESCRIPTION, NATIVE_HOST_NAME, is_valid_http_header_name,
+    is_valid_http_header_value, resolve_data_dir_for_unix, resolve_data_dir_for_windows,
+    resolve_default_data_dir, resolve_default_db_path,
 };
 pub use db::{Database, DbError};
 pub use error::{

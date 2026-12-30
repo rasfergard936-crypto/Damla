@@ -51,12 +51,17 @@ const AD_URL_PATTERNS = [
   /\/(ads|ad|adserver|adunit|adtag|sponsor|promo[-_]?ad)\//i,
 ];
 
-const SEGMENT_OR_NOISE_PATTERNS = [
-  /\.(ts|m4s|cmfv|cmfa|vtt|srt|ttml|jpg|jpeg|png|webp|gif|svg|ico|css|js|mjs|json|woff2?|ttf|map)(?:$|[?#])/i,
+const MEDIA_SEGMENT_PATTERNS = [
+  /\.(ts|m4s|cmfv|cmfa|vtt|srt|ttml)(?:$|[?#])/i,
   /(?:^|\/)(init|segment|seg|chunk|frag|part)[-_.]?\d*\.(mp4|m4v|webm|m4a)(?:$|[?#])/i,
   /(?:^|[/?&_.-])(storyboard|sprite|thumbnail|thumb|hover[-_]?preview|preview[-_]?clip|avatar|banner|hero[-_]?bg|background[-_]?video|loop[-_]?bg)(?:$|[/?&_.-])/i,
   /[?&](range|bytestart|byteend|sq)=/i,
 ];
+
+const STATIC_ASSET_EXT_PATTERN =
+  /\.(jpg|jpeg|png|webp|gif|svg|ico|css|js|mjs|json|woff2?|ttf|map)(?:$|[?#])/i;
+
+const SEGMENT_OR_NOISE_PATTERNS = [...MEDIA_SEGMENT_PATTERNS, STATIC_ASSET_EXT_PATTERN];
 
 const VOLATILE_QUERY_PARAMS = new Set([
   "token",
@@ -98,11 +103,36 @@ const ALLOWED_FORWARD_HEADERS = new Set([
   "user-agent",
   "cookie",
   "authorization",
+  "accept-language",
 ]);
+
+const BLOCKED_X_HEADERS = new Set([
+  "x-client-data",
+  "x-purpose",
+  "x-moz",
+  "x-forwarded-for",
+  "x-forwarded-host",
+  "x-forwarded-proto",
+]);
+
+const VALID_HEADER_TOKEN_RE = /^[A-Za-z0-9!#$%&'*+.^_`|~][A-Za-z0-9!#$%&'*+\-.^_`|~]*$/;
 
 const MIN_DIRECT_VIDEO_BYTES = 256 * 1024;
 const MIN_CLIP_DURATION_SECS = 6;
 const MAX_STORED_INLINE_BYTES = 512 * 1024;
+
+export function stripUrlFragment(rawUrl) {
+  if (typeof rawUrl !== "string") {
+    return "";
+  }
+  try {
+    const parsed = new URL(rawUrl);
+    parsed.hash = "";
+    return parsed.href;
+  } catch {
+    return rawUrl.split("#")[0];
+  }
+}
 
 export function isHttpUrl(rawUrl) {
   if (typeof rawUrl !== "string") {
@@ -180,6 +210,18 @@ export function isAdOrTrackerUrl(rawUrl) {
   return false;
 }
 
+export function isMediaSegmentOrPreviewUrl(rawUrl) {
+  if (typeof rawUrl !== "string" || rawUrl.length === 0) {
+    return true;
+  }
+  for (const pattern of MEDIA_SEGMENT_PATTERNS) {
+    if (pattern.test(rawUrl)) {
+      return true;
+    }
+  }
+  return false;
+}
+
 export function isSegmentOrNoiseUrl(rawUrl) {
   if (typeof rawUrl !== "string" || rawUrl.length === 0) {
     return true;
@@ -201,7 +243,7 @@ export function classifyMediaCandidate({
   if (typeof url !== "string" || (!isHttpUrl(url) && !url.startsWith("blob:"))) {
     return null;
   }
-  if (isAdOrTrackerUrl(url) || isSegmentOrNoiseUrl(url)) {
+  if (isAdOrTrackerUrl(url) || isMediaSegmentOrPreviewUrl(url)) {
     return null;
   }
 
@@ -217,13 +259,26 @@ export function classifyMediaCandidate({
     pathname = url.toLowerCase();
   }
 
-  if (
+  const isManifestMime =
     mime === "application/vnd.apple.mpegurl" ||
     mime === "application/x-mpegurl" ||
     mime === "audio/mpegurl" ||
-    mime === "audio/x-mpegurl" ||
-    /\.m3u8?$/i.test(pathname)
-  ) {
+    mime === "audio/x-mpegurl";
+  const isDashMime = mime === "application/dash+xml";
+  const isDirectMime =
+    mime === "video/mp4" ||
+    mime === "video/webm" ||
+    mime === "video/quicktime" ||
+    mime === "video/x-m4v" ||
+    mime === "video/ogg";
+
+  // Gizli uzantılı (.png/.jpg/.js) ancak gerçek medya/manifest MIME'li yanıtlar kabul edilir;
+  // aksi halde statik varlık uzantıları elenir.
+  if (!isManifestMime && !isDashMime && !isDirectMime && STATIC_ASSET_EXT_PATTERN.test(url)) {
+    return null;
+  }
+
+  if (isManifestMime || /\.m3u8?$/i.test(pathname)) {
     const looksMaster =
       /(?:^|\/)(master|playlist|index|manifest)[^/]*\.m3u8?$/i.test(pathname) &&
       !/(chunklist|media_|audio|sub|subtitle|caption)/i.test(pathname);
@@ -234,11 +289,7 @@ export function classifyMediaCandidate({
     };
   }
 
-  if (
-    mime === "application/dash+xml" ||
-    /\.mpd$/i.test(pathname) ||
-    /\.isml?\/manifest$/i.test(pathname)
-  ) {
+  if (isDashMime || /\.mpd$/i.test(pathname) || /\.isml?\/manifest$/i.test(pathname)) {
     return {
       kind: "mpd",
       isMasterHint: true,
@@ -246,12 +297,6 @@ export function classifyMediaCandidate({
     };
   }
 
-  const isDirectMime =
-    mime === "video/mp4" ||
-    mime === "video/webm" ||
-    mime === "video/quicktime" ||
-    mime === "video/x-m4v" ||
-    mime === "video/ogg";
   const isDirectExt = /\.(mp4|webm|m4v|mov|ogv)$/i.test(pathname);
 
   if (isDirectMime || isDirectExt) {
@@ -453,6 +498,20 @@ export function canonicalStreamKey(rawUrl, inlineManifest = null) {
   }
 }
 
+function isAllowedCustomXHeader(lower) {
+  if (!lower.startsWith("x-") || lower.length <= 2) {
+    return false;
+  }
+  if (
+    BLOCKED_X_HEADERS.has(lower) ||
+    lower.startsWith("x-chrome-") ||
+    lower.startsWith("x-devtools-")
+  ) {
+    return false;
+  }
+  return true;
+}
+
 export function sanitizeForwardHeaders(rawHeaders) {
   if (!rawHeaders) {
     return [];
@@ -474,19 +533,71 @@ export function sanitizeForwardHeaders(rawHeaders) {
     }
     const name = rawName.trim();
     const lower = name.toLowerCase();
-    if (!ALLOWED_FORWARD_HEADERS.has(lower)) {
+    if (!ALLOWED_FORWARD_HEADERS.has(lower) && !isAllowedCustomXHeader(lower)) {
       continue;
     }
-    if (/[\r\n:\0]/.test(name)) {
+    if (!VALID_HEADER_TOKEN_RE.test(name)) {
       continue;
     }
-    const cleanValue = rawValue.replace(/[\r\n\0]+/g, " ").trim();
+    const cleanValue = rawValue.replace(/[\x00-\x08\x0a-\x1f\x7f]+/g, " ").trim();
     if (!cleanValue) {
       continue;
     }
     dedup.set(lower, [name, cleanValue]);
   }
   return Array.from(dedup.values());
+}
+
+/**
+ * Gerçek `webRequest` başlıklarını (`authoritative`) sentetik yedek başlıkların ezmesini engeller;
+ * anahtar adına (küçük harf) göre güvenli birleştirme yapar.
+ */
+export function mergeStreamHeaders(
+  prevHeaders,
+  incomingHeaders,
+  { prevAuthoritative = false, incomingAuthoritative = false } = {},
+) {
+  const prevClean = sanitizeForwardHeaders(prevHeaders);
+  const incomingClean = sanitizeForwardHeaders(incomingHeaders);
+
+  if (prevClean.length === 0) {
+    return {
+      headers: incomingClean,
+      headersAuthoritative: incomingClean.length > 0 && Boolean(incomingAuthoritative),
+    };
+  }
+  if (incomingClean.length === 0) {
+    return {
+      headers: prevClean,
+      headersAuthoritative: Boolean(prevAuthoritative),
+    };
+  }
+
+  const merged = new Map();
+  if (prevAuthoritative && !incomingAuthoritative) {
+    // Önce gerçek yakalanan başlıkları koy; sentetik yedek yalnızca eksik alanları doldursun.
+    for (const [name, value] of prevClean) {
+      merged.set(name.toLowerCase(), [name, value]);
+    }
+    for (const [name, value] of incomingClean) {
+      const key = name.toLowerCase();
+      if (!merged.has(key)) {
+        merged.set(key, [name, value]);
+      }
+    }
+    return { headers: Array.from(merged.values()), headersAuthoritative: true };
+  }
+
+  for (const [name, value] of prevClean) {
+    merged.set(name.toLowerCase(), [name, value]);
+  }
+  for (const [name, value] of incomingClean) {
+    merged.set(name.toLowerCase(), [name, value]);
+  }
+  return {
+    headers: Array.from(merged.values()),
+    headersAuthoritative: Boolean(prevAuthoritative || incomingAuthoritative),
+  };
 }
 
 export function formatResolutionLabel(height) {
@@ -608,7 +719,11 @@ export function filterAndRankStreams(rawStreams, videoHint = null) {
       drmBlockedCount += 1;
       continue;
     }
-    if (isAdOrTrackerUrl(raw.url) || isSegmentOrNoiseUrl(raw.url)) {
+    if (isAdOrTrackerUrl(raw.url)) {
+      continue;
+    }
+    const bodyVerified = Boolean(raw.manifestParsed || raw.inlineManifest);
+    if (!bodyVerified && isSegmentOrNoiseUrl(raw.url)) {
       continue;
     }
     if (raw.isAudioOnly) {
@@ -639,16 +754,28 @@ export function filterAndRankStreams(rawStreams, videoHint = null) {
     if (!prev) {
       deduped.set(key, { ...raw, canonicalKey: key });
     } else {
+      const mergedHdr = mergeStreamHeaders(prev.headers, raw.headers, {
+        prevAuthoritative: Boolean(prev.headersAuthoritative),
+        incomingAuthoritative: Boolean(raw.headersAuthoritative),
+      });
+      const resolvedIsMaster = raw.manifestParsed
+        ? Boolean(raw.isMaster)
+        : prev.manifestParsed
+          ? Boolean(prev.isMaster)
+          : Boolean(prev.isMaster || raw.isMaster);
       const merged = {
         ...prev,
         ...raw,
         canonicalKey: key,
-        isMaster: Boolean(prev.isMaster || raw.isMaster),
+        manifestParsed: Boolean(prev.manifestParsed || raw.manifestParsed),
+        isMaster: resolvedIsMaster,
         resolutionHeight: Math.max(prev.resolutionHeight || 0, raw.resolutionHeight || 0) || null,
         durationSecs: raw.durationSecs ?? prev.durationSecs ?? null,
         contentLength: Math.max(prev.contentLength || 0, raw.contentLength || 0) || null,
-        headers: raw.headers && raw.headers.length > 0 ? raw.headers : prev.headers || [],
+        headers: mergedHdr.headers,
+        headersAuthoritative: mergedHdr.headersAuthoritative,
         inlineManifest: raw.inlineManifest || prev.inlineManifest || null,
+        baseUrl: raw.baseUrl || prev.baseUrl || null,
         detectedAt: Math.max(prev.detectedAt || 0, raw.detectedAt || 0),
       };
       deduped.set(key, merged);

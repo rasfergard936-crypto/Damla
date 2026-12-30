@@ -92,6 +92,15 @@ export function SettingsModal({
       })
       .catch(() => {});
 
+    return () => {
+      cancelled = true;
+    };
+  }, [open]);
+
+  useEffect(() => {
+    if (!open) {
+      return;
+    }
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key === "Escape") {
         onClose();
@@ -99,7 +108,6 @@ export function SettingsModal({
     };
     window.addEventListener("keydown", onKeyDown);
     return () => {
-      cancelled = true;
       window.removeEventListener("keydown", onKeyDown);
     };
   }, [open, onClose]);

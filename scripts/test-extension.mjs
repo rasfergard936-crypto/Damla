@@ -30,6 +30,13 @@ test("manifest.json is valid MV3 with required permissions, MAIN world page-hook
   assert.ok(mainHook, "page-hook.js content script must exist");
   assert.equal(mainHook.world, "MAIN");
   assert.equal(mainHook.run_at, "document_start");
+  assert.equal(mainHook.match_about_blank, true);
+  assert.equal(mainHook.match_origin_as_fallback, true);
+
+  const bridgeHook = manifest.content_scripts.find((c) => c.js.includes("content-bridge.js"));
+  assert.ok(bridgeHook, "content-bridge.js content script must exist");
+  assert.equal(bridgeHook.match_about_blank, true);
+  assert.equal(bridgeHook.match_origin_as_fallback, true);
 
   for (const size of ["16", "32", "48", "128"]) {
     const iconRel = manifest.icons[size];
@@ -236,23 +243,102 @@ test("filters out ads, short clips, segments, DRM, and duplicate/variant playlis
   assert.equal(ranked.others[0].id, "direct-backup");
 });
 
-test("sanitizeForwardHeaders whitelists safe headers and strips CR/LF injection", () => {
+test("sanitizeForwardHeaders whitelists safe headers, allows custom X-* auth headers, and rejects injection", () => {
   const sanitized = sanitizeForwardHeaders([
     { name: "Referer", value: "https://site.example.com/\r\nX-Evil: 1" },
     { name: "Origin", value: "https://site.example.com" },
     { name: "Sec-Fetch-Site", value: "same-origin" },
     { name: "Cookie", value: "sid=abc" },
+    { name: "X-Auth-Token", value: "tok_987" },
+    { name: "X-Client-Data", value: "chrome-internal" },
+    { name: "--version", value: "1" },
+    { name: "@/etc/passwd", value: "1" },
   ]);
   assert.deepEqual(sanitized, [
     ["Referer", "https://site.example.com/ X-Evil: 1"],
     ["Origin", "https://site.example.com"],
     ["Cookie", "sid=abc"],
+    ["X-Auth-Token", "tok_987"],
   ]);
+});
+
+test("hardened manifest capture: disguised MIME/ext, header preservation, authoritative isMaster, and inline manifest", async () => {
+  // 1) Disguised .png URL with real mpegurl MIME is accepted by classifyMediaCandidate
+  const disguised = classifyMediaCandidate({
+    url: "https://cdn.example.com/assets/poster.png?id=42",
+    contentType: "application/vnd.apple.mpegurl",
+  });
+  assert.ok(disguised);
+  assert.equal(disguised.kind, "m3u8");
+
+  // 2) Heuristic isMaster=true on 1080p/index.m3u8 is cleared by authoritative manifestParsed isMaster=false
+  const ranked = filterAndRankStreams([
+    {
+      id: "var-wr",
+      url: "https://cdn.example.com/ep1/1080p/index.m3u8",
+      kind: "m3u8",
+      isMaster: true,
+      headers: [
+        ["Cookie", "sid=real"],
+        ["X-Auth-Token", "tok1"],
+      ],
+      headersAuthoritative: true,
+      detectedAt: 10,
+    },
+    {
+      id: "var-body",
+      url: "https://cdn.example.com/ep1/1080p/index.m3u8",
+      kind: "m3u8",
+      manifestParsed: true,
+      isMaster: false,
+      resolutionHeight: 1080,
+      durationSecs: 1200,
+      headers: [["Referer", "https://wrong.example.com/"]],
+      headersAuthoritative: false,
+      detectedAt: 20,
+    },
+    {
+      id: "master-body",
+      url: "https://cdn.example.com/ep1/master.m3u8",
+      kind: "m3u8",
+      manifestParsed: true,
+      isMaster: true,
+      resolutionHeight: 1080,
+      detectedAt: 15,
+    },
+  ]);
+
+  assert.ok(ranked.primary);
+  assert.equal(ranked.primary.url, "https://cdn.example.com/ep1/master.m3u8");
+  assert.equal(ranked.others.length, 0, "video-only variant index.m3u8 must be hidden under master.m3u8");
+
+  // 3) Disguised extensionless body-verified manifest passes filterAndRankStreams
+  const disguisedRanked = filterAndRankStreams([
+    {
+      id: "hidden-png",
+      url: "https://cdn.example.com/img/stream.png",
+      kind: "m3u8",
+      manifestParsed: true,
+      isMaster: true,
+      inlineManifest: {
+        content: "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=3000000,RESOLUTION=1920x1080\nv.m3u8\n",
+        kind: "m3u8",
+        base_url: "https://cdn.example.com/img/",
+      },
+      detectedAt: 30,
+    },
+  ]);
+  assert.ok(disguisedRanked.primary);
+  assert.equal(disguisedRanked.primary.url, "https://cdn.example.com/img/stream.png");
 });
 
 test("background.js stores tab state in chrome.storage.session, handles direct platforms, and enforces double-click lock", async () => {
   const sessionStore = new Map();
   const messageListeners = [];
+  const beforeSendListeners = [];
+  const headersReceivedListeners = [];
+  const completedListeners = [];
+  const tabUpdatedListeners = [];
   const nativeCalls = [];
   let activeTab = {
     id: 42,
@@ -310,12 +396,28 @@ test("background.js stores tab state in chrome.storage.session, handles direct p
         cb(null);
       },
       onRemoved: { addListener() {} },
-      onUpdated: { addListener() {} },
+      onUpdated: {
+        addListener(fn) {
+          tabUpdatedListeners.push(fn);
+        },
+      },
     },
     webRequest: {
-      onBeforeSendHeaders: { addListener() {} },
-      onHeadersReceived: { addListener() {} },
-      onCompleted: { addListener() {} },
+      onBeforeSendHeaders: {
+        addListener(fn) {
+          beforeSendListeners.push(fn);
+        },
+      },
+      onHeadersReceived: {
+        addListener(fn) {
+          headersReceivedListeners.push(fn);
+        },
+      },
+      onCompleted: {
+        addListener(fn) {
+          completedListeners.push(fn);
+        },
+      },
       onErrorOccurred: { addListener() {} },
     },
   };
@@ -410,6 +512,86 @@ test("background.js stores tab state in chrome.storage.session, handles direct p
   assert.equal(lastNative.payload.page_url, activeTab.url);
   assert.equal(lastNative.payload.inline_manifest.kind, "m3u8");
   assert.equal(lastNative.payload.base_url, "https://cdn.example.org/live/");
+
+  // 3) Disguised HTTP manifest (.png) preserves real webRequest Cookie/Authorization/X-Auth-Token/iframe Referer
+  //    even after onCompleted, stores inline_manifest, and ignores subframe title + 302 redirects
+  activeTab = {
+    id: 88,
+    url: "https://site.example.org/episode-1",
+    title: "Bölüm 1",
+  };
+  const disguisedUrl = "https://cdn.example.org/img/stream.png?tok=one-time";
+
+  // 302 redirect must be ignored
+  headersReceivedListeners[0]({
+    tabId: 88,
+    requestId: "req-302",
+    url: "https://site.example.org/redirect.mp4",
+    statusCode: 302,
+    responseHeaders: [{ name: "content-type", value: "video/mp4" }],
+  });
+
+  beforeSendListeners[0]({
+    tabId: 88,
+    requestId: "req-disguised",
+    url: disguisedUrl,
+    requestHeaders: [
+      { name: "Cookie", value: "sid=keepme" },
+      { name: "Authorization", value: "Bearer secret-tok" },
+      { name: "X-Auth-Token", value: "custom-x-tok" },
+      { name: "Referer", value: "https://embed.example.org/player/9" },
+    ],
+  });
+  completedListeners[0]({ requestId: "req-disguised" });
+
+  await dispatch(
+    {
+      type: "DAMLA_MANIFEST_BODY",
+      payload: {
+        url: disguisedUrl,
+        kind: "m3u8",
+        content: "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=3000000,RESOLUTION=1920x1080\nv.m3u8\n",
+        pageUrl: "https://embed.example.org/player/9",
+        title: "Player",
+      },
+    },
+    { tab: activeTab, frameId: 5, url: "https://embed.example.org/player/9" },
+  );
+  await new Promise((r) => setTimeout(r, 20));
+
+  const disguisedState = await dispatch({ type: "DAMLA_GET_POPUP_STATE" });
+  assert.equal(disguisedState.title, "Bölüm 1", "iframe title must not clobber top page title");
+  assert.ok(disguisedState.primary);
+  assert.equal(disguisedState.primary.url, disguisedUrl);
+  assert.equal(disguisedState.others.length, 0, "302 redirect must not be captured");
+
+  const sendDisguised = await dispatch({
+    type: "DAMLA_SEND_TO_DAMLA",
+    payload: {
+      mode: "detected_stream",
+      tabId: 88,
+      streamId: disguisedState.primary.id,
+      canonicalKey: disguisedState.primary.canonicalKey,
+    },
+  });
+  assert.equal(sendDisguised.ok, true);
+  const disguisedNative = nativeCalls.at(-1).payload;
+  const hdrMap = new Map(disguisedNative.headers.map(([k, v]) => [k.toLowerCase(), v]));
+  assert.equal(hdrMap.get("cookie"), "sid=keepme");
+  assert.equal(hdrMap.get("authorization"), "Bearer secret-tok");
+  assert.equal(hdrMap.get("x-auth-token"), "custom-x-tok");
+  assert.equal(hdrMap.get("referer"), "https://embed.example.org/player/9");
+  assert.equal(disguisedNative.inline_manifest.kind, "m3u8");
+  assert.equal(disguisedNative.base_url, "https://cdn.example.org/img/");
+
+  // 4) Hash navigation preserves streams; F5 reload (status: "loading") clears stale streams
+  tabUpdatedListeners[0](88, { url: "https://site.example.org/episode-1#comments" }, activeTab);
+  await new Promise((r) => setTimeout(r, 20));
+  assert.ok(sessionStore.has("tab_88"), "#hash change must not wipe active streams");
+
+  tabUpdatedListeners[0](88, { status: "loading" }, activeTab);
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(sessionStore.has("tab_88"), false, "F5 reload must clear stale streams");
 
   delete globalThis.chrome;
 });

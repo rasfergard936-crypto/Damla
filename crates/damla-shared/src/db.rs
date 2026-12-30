@@ -189,6 +189,84 @@ impl Database {
         .await
     }
 
+    /// Yeni indirme kaydını ekler ve isteğe bağlı olarak ilgili `bridge_inbox` satırını
+    /// aynı `IMMEDIATE` SQLite transaction'ı içinde atomik olarak `processed` işaretler.
+    pub async fn insert_job_with_context_for_inbox(
+        &self,
+        job: DownloadJob,
+        context: JobExecutionContext,
+        inbox_id: String,
+    ) -> Result<(), DbError> {
+        let now_str = Utc::now().to_rfc3339();
+        self.run_blocking(move |conn| {
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let headers_json = if context.headers.is_empty() {
+                None
+            } else {
+                Some(serde_json::to_string(&context.headers)?)
+            };
+
+            tx.execute(
+                "INSERT INTO downloads (
+                    id, url, page_url, title, thumbnail_url, duration_secs,
+                    format, quality, status, progress_percent, downloaded_bytes,
+                    total_bytes, speed_bytes_per_sec, eta_secs, work_dir,
+                    output_path, error_message, created_at, updated_at,
+                    base_url, headers_json, manifest_rel_path
+                ) VALUES (
+                    ?1, ?2, ?3, ?4, ?5, ?6,
+                    ?7, ?8, ?9, ?10, ?11,
+                    ?12, ?13, ?14, ?15,
+                    ?16, ?17, ?18, ?19,
+                    ?20, ?21, ?22
+                )",
+                params![
+                    job.id,
+                    job.url,
+                    job.page_url,
+                    job.title,
+                    job.thumbnail_url,
+                    job.duration_secs.map(u64_to_sqlite_i64),
+                    job.format.as_db_str(),
+                    job.quality.as_db_str(),
+                    job.status.as_db_str(),
+                    job.progress_percent,
+                    u64_to_sqlite_i64(job.downloaded_bytes),
+                    job.total_bytes.map(u64_to_sqlite_i64),
+                    job.speed_bytes_per_sec.map(u64_to_sqlite_i64),
+                    job.eta_secs.map(u64_to_sqlite_i64),
+                    job.work_dir,
+                    job.output_path,
+                    job.error_message,
+                    job.created_at.to_rfc3339(),
+                    job.updated_at.to_rfc3339(),
+                    context.base_url,
+                    headers_json,
+                    context.manifest_rel_path,
+                ],
+            )?;
+
+            tx.execute(
+                "UPDATE bridge_inbox
+                 SET status = ?1,
+                     job_id = ?2,
+                     error_message = NULL,
+                     processed_at = ?3
+                 WHERE id = ?4",
+                params![
+                    BridgeInboxStatus::Processed.as_db_str(),
+                    job.id,
+                    now_str,
+                    inbox_id,
+                ],
+            )?;
+
+            tx.commit()?;
+            Ok(())
+        })
+        .await
+    }
+
     pub async fn get_job(&self, id: String) -> Result<Option<DownloadJob>, DbError> {
         self.run_blocking(move |conn| {
             let mut stmt = conn.prepare(
@@ -322,6 +400,38 @@ impl Database {
         .await
     }
 
+    /// İşi yalnızca mevcut durumu `expected` ile eşleşiyorsa atomik olarak `next` durumuna geçirir.
+    /// `pause_job` / `cancel_job` / `remove_job` ile `pump_queue` arasındaki yarış koşulunu kapatır.
+    pub async fn transition_job_status_if(
+        &self,
+        id: String,
+        expected: DownloadStatus,
+        next: DownloadStatus,
+        error_message: Option<String>,
+    ) -> Result<bool, DbError> {
+        let now = Utc::now().to_rfc3339();
+        self.run_blocking(move |conn| {
+            let changed = conn.execute(
+                "UPDATE downloads
+                 SET status = ?1,
+                     error_message = ?2,
+                     speed_bytes_per_sec = NULL,
+                     eta_secs = NULL,
+                     updated_at = ?3
+                 WHERE id = ?4 AND status = ?5",
+                params![
+                    next.as_db_str(),
+                    error_message,
+                    now,
+                    id,
+                    expected.as_db_str(),
+                ],
+            )?;
+            Ok(changed > 0)
+        })
+        .await
+    }
+
     pub async fn update_job_progress(&self, update: ProgressUpdate) -> Result<bool, DbError> {
         let now = Utc::now().to_rfc3339();
         let clamped = if update.progress_percent.is_finite() {
@@ -396,7 +506,7 @@ impl Database {
         let now = Utc::now();
         let now_str = now.to_rfc3339();
         self.run_blocking(move |conn| {
-            let tx = conn.transaction()?;
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
 
             let existing = {
                 let mut stmt = tx.prepare(
@@ -981,8 +1091,10 @@ impl Database {
 
     /// Bekleyen (`pending`) tüm `bridge_inbox` öğelerini tek bir `IMMEDIATE` transaction içinde
     /// atomik olarak `processing` durumuna alıp FIFO sırasıyla döndürür (çifte kuyruğa almayı önler).
+    /// Bozuk/ayrıştırılamayan tekil satırlar diğer geçerli satırları bloklamadan `failed` işaretlenir.
     pub async fn claim_pending_bridge_inbox_items(&self) -> Result<Vec<BridgeInboxItem>, DbError> {
-        self.run_blocking(|conn| {
+        let now_str = Utc::now().to_rfc3339();
+        self.run_blocking(move |conn| {
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
             let raw_rows = {
                 let mut stmt = tx.prepare(
@@ -1003,17 +1115,98 @@ impl Database {
 
             let mut items = Vec::with_capacity(raw_rows.len());
             for raw in raw_rows {
-                let mut item = parse_bridge_inbox_raw(raw)?;
-                tx.execute(
-                    "UPDATE bridge_inbox SET status = ?1 WHERE id = ?2",
-                    params![BridgeInboxStatus::Processing.as_db_str(), item.id],
-                )?;
-                item.status = BridgeInboxStatus::Processing;
-                items.push(item);
+                let raw_id = raw.id.clone();
+                match parse_bridge_inbox_raw(raw) {
+                    Ok(mut item) => {
+                        tx.execute(
+                            "UPDATE bridge_inbox SET status = ?1 WHERE id = ?2",
+                            params![BridgeInboxStatus::Processing.as_db_str(), item.id],
+                        )?;
+                        item.status = BridgeInboxStatus::Processing;
+                        items.push(item);
+                    }
+                    Err(err) => {
+                        tx.execute(
+                            "UPDATE bridge_inbox
+                             SET status = ?1,
+                                 error_message = ?2,
+                                 processed_at = ?3
+                             WHERE id = ?4",
+                            params![
+                                BridgeInboxStatus::Failed.as_db_str(),
+                                err.to_string(),
+                                now_str,
+                                raw_id,
+                            ],
+                        )?;
+                    }
+                }
             }
 
             tx.commit()?;
             Ok(items)
+        })
+        .await
+    }
+
+    /// Bekleyen (`pending`) en eski geçerli tek bir `bridge_inbox` öğesini atomik olarak
+    /// `processing` durumuna alıp döndürür; bozuk satırları `failed` işaretleyip atlar.
+    pub async fn claim_next_pending_bridge_inbox_item(
+        &self,
+    ) -> Result<Option<BridgeInboxItem>, DbError> {
+        let now_str = Utc::now().to_rfc3339();
+        self.run_blocking(move |conn| {
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let raw_rows = {
+                let mut stmt = tx.prepare(
+                    "SELECT
+                        id, url, page_url, title, format, quality,
+                        headers_json, base_url, inline_manifest_json,
+                        status, job_id, error_message, created_at, processed_at
+                     FROM bridge_inbox
+                     WHERE status = ?1
+                     ORDER BY created_at ASC, rowid ASC",
+                )?;
+                stmt.query_map(
+                    params![BridgeInboxStatus::Pending.as_db_str()],
+                    row_to_bridge_inbox_raw,
+                )?
+                .collect::<Result<Vec<_>, _>>()?
+            };
+
+            let mut claimed = None;
+            for raw in raw_rows {
+                let raw_id = raw.id.clone();
+                match parse_bridge_inbox_raw(raw) {
+                    Ok(mut item) => {
+                        tx.execute(
+                            "UPDATE bridge_inbox SET status = ?1 WHERE id = ?2",
+                            params![BridgeInboxStatus::Processing.as_db_str(), item.id],
+                        )?;
+                        item.status = BridgeInboxStatus::Processing;
+                        claimed = Some(item);
+                        break;
+                    }
+                    Err(err) => {
+                        tx.execute(
+                            "UPDATE bridge_inbox
+                             SET status = ?1,
+                                 error_message = ?2,
+                                 processed_at = ?3
+                             WHERE id = ?4",
+                            params![
+                                BridgeInboxStatus::Failed.as_db_str(),
+                                err.to_string(),
+                                now_str,
+                                raw_id,
+                            ],
+                        )?;
+                    }
+                }
+            }
+
+            tx.commit()?;
+            Ok(claimed)
         })
         .await
     }
@@ -1129,10 +1322,15 @@ fn table_has_column(conn: &Connection, table: &str, column: &str) -> Result<bool
 }
 
 fn run_migrations(conn: &mut Connection) -> Result<(), DbError> {
-    let version: i32 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+    let initial_version: i32 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+    if initial_version >= CURRENT_SCHEMA_VERSION {
+        return Ok(());
+    }
+
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let version: i32 = tx.query_row("PRAGMA user_version", [], |r| r.get(0))?;
 
     if version < 1 {
-        let tx = conn.transaction()?;
         tx.execute_batch(
             "CREATE TABLE IF NOT EXISTS downloads (
                  id TEXT PRIMARY KEY,
@@ -1219,7 +1417,6 @@ fn run_migrations(conn: &mut Connection) -> Result<(), DbError> {
     }
 
     if version < 2 {
-        let tx = conn.transaction()?;
         if !table_has_column(&tx, "downloads", "base_url")? {
             tx.execute("ALTER TABLE downloads ADD COLUMN base_url TEXT", [])?;
         }
@@ -1254,11 +1451,9 @@ fn run_migrations(conn: &mut Connection) -> Result<(), DbError> {
 
              PRAGMA user_version = 2;",
         )?;
-        tx.commit()?;
     }
 
     if version < CURRENT_SCHEMA_VERSION {
-        let tx = conn.transaction()?;
         tx.execute_batch(
             "CREATE TABLE IF NOT EXISTS bridge_inbox (
                  id TEXT PRIMARY KEY,
@@ -1281,9 +1476,9 @@ fn run_migrations(conn: &mut Connection) -> Result<(), DbError> {
 
              PRAGMA user_version = 3;",
         )?;
-        tx.commit()?;
     }
 
+    tx.commit()?;
     Ok(())
 }
 
@@ -1994,5 +2189,49 @@ mod tests {
                 .len(),
             1
         );
+    }
+
+    #[tokio::test]
+    async fn malformed_pending_bridge_inbox_row_does_not_block_valid_items() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let db_path = tmp.path().join("poison_inbox.db");
+        let db = Database::open(&db_path).await.expect("open db");
+
+        // Doğrudan bozuk `headers_json` ile bir `pending` satır yerleştir.
+        {
+            let conn = Connection::open(&db_path).expect("raw conn");
+            conn.execute(
+                "INSERT INTO bridge_inbox (
+                    id, url, format, quality, headers_json, status, created_at
+                ) VALUES ('poison-1', 'https://example.com/bad', 'video_mp4', 'best', '{not-json', 'pending', '2026-01-01T00:00:00Z')",
+                [],
+            )
+            .expect("insert poison");
+        }
+
+        let valid = db
+            .enqueue_bridge_inbox_item(BridgeDownloadPayload::simple(
+                "https://example.com/good.m3u8",
+            ))
+            .await
+            .expect("enqueue valid");
+
+        let claimed = db
+            .claim_next_pending_bridge_inbox_item()
+            .await
+            .expect("claim next")
+            .expect("valid item must be claimed");
+        assert_eq!(claimed.id, valid.id);
+
+        let conn = Connection::open(&db_path).expect("verify conn");
+        let (status, err_msg): (String, Option<String>) = conn
+            .query_row(
+                "SELECT status, error_message FROM bridge_inbox WHERE id = 'poison-1'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .expect("poison row exists");
+        assert_eq!(status, "failed");
+        assert!(err_msg.is_some());
     }
 }
